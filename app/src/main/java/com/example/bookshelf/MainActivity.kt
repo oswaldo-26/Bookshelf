@@ -9,6 +9,7 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfDocument
 import android.graphics.Paint as AndroidPaint
@@ -21,6 +22,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -115,6 +117,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.content.FileProvider
 import com.example.bookshelf.ui.components.BookCoverImage
 import com.example.bookshelf.ui.components.BookProgressBar
 import com.example.bookshelf.ui.components.FloatingNavDock
@@ -145,6 +148,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -178,11 +182,13 @@ data class WritingProject(val id: String, val title: String, val chapterIds: Lis
 data class WritingRevision(val id: String, val title: String, val created: Long, val wordCount: Int, val preview: String = "")
 data class WritingRevisionContent(val title: String, val body: String)
 
-private data class AvailableAppUpdate(val version: String, val releaseUrl: String)
+private data class AvailableAppUpdate(val version: String, val releaseUrl: String, val apkUrl: String)
 private sealed interface AppUpdateStatus {
     data object Checking : AppUpdateStatus
     data class Current(val version: String) : AppUpdateStatus
     data class Available(val current: String, val update: AvailableAppUpdate) : AppUpdateStatus
+    data class Downloading(val update: AvailableAppUpdate, val progress: Int) : AppUpdateStatus
+    data class ReadyToInstall(val update: AvailableAppUpdate, val apk: File) : AppUpdateStatus
     data object Failed : AppUpdateStatus
 }
 
@@ -203,7 +209,13 @@ private suspend fun checkForAppUpdate(context: Context): AppUpdateStatus = withC
         val release = JSONObject(connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
         val version = release.optString("tag_name").trimStart('v', 'V')
         val url = release.optString("html_url")
-        if (version.isBlank() || url.isBlank()) return@withContext AppUpdateStatus.Failed
+        val assets = release.optJSONArray("assets") ?: JSONArray()
+        val apkUrl = (0 until assets.length()).asSequence()
+            .mapNotNull { assets.optJSONObject(it) }
+            .firstOrNull { it.optString("name").equals("Bookshelf.apk", ignoreCase = true) }
+            ?.optString("browser_download_url")
+            .orEmpty()
+        if (version.isBlank() || url.isBlank() || apkUrl.isBlank()) return@withContext AppUpdateStatus.Failed
         val currentParts = currentVersion.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
         val updateParts = version.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
         val count = maxOf(currentParts.size, updateParts.size)
@@ -213,13 +225,66 @@ private suspend fun checkForAppUpdate(context: Context): AppUpdateStatus = withC
             val updatePart = updateParts.getOrElse(i) { 0 }
             if (updatePart != currentPart) { comparison = updatePart.compareTo(currentPart); break }
         }
-        if (comparison > 0) AppUpdateStatus.Available(currentVersion, AvailableAppUpdate(version, url))
+        if (comparison > 0) AppUpdateStatus.Available(currentVersion, AvailableAppUpdate(version, url, apkUrl))
         else AppUpdateStatus.Current(currentVersion)
     } catch (_: Exception) {
         AppUpdateStatus.Failed
     } finally {
         connection.disconnect()
     }
+}
+
+private suspend fun downloadUpdateApk(
+    context: Context,
+    update: AvailableAppUpdate,
+    onProgress: (Int) -> Unit
+): File = withContext(Dispatchers.IO) {
+    val connection = (URL(update.apkUrl).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 15000
+        readTimeout = 30000
+        setRequestProperty("User-Agent", "Bookshelf-Android")
+    }
+    try {
+        if (connection.responseCode !in 200..299) error("Download failed (${connection.responseCode})")
+        val total = connection.contentLengthLong
+        val directory = File(context.cacheDir, "updates").apply { mkdirs() }
+        val apk = File(directory, "Bookshelf-${update.version}.apk")
+        connection.inputStream.use { input ->
+            FileOutputStream(apk).use { output ->
+                val buffer = ByteArray(64 * 1024)
+                var copied = 0L
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                    copied += count
+                    if (total > 0) onProgress(((copied * 100) / total).toInt().coerceIn(0, 100))
+                }
+                output.fd.sync()
+            }
+        }
+        apk
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun requestInstallUpdate(context: Context, apk: File): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+        context.startActivity(
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        return false
+    }
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apk)
+    context.startActivity(
+        Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    )
+    return true
 }
 
 class Store(private val c: Context) {
@@ -3700,6 +3765,7 @@ fun Line(label: String, end: @Composable () -> Unit) =
 fun Settings(s: Store) {
     var confirmReset by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val updateScope = rememberCoroutineScope()
     var updateCheck by remember { mutableIntStateOf(0) }
     var updateStatus by remember { mutableStateOf<AppUpdateStatus>(AppUpdateStatus.Checking) }
     val themes = listOf("Auto", "Light", "Dark")
@@ -3746,6 +3812,14 @@ fun Settings(s: Store) {
                                 Text("Version ${status.update.version} is available", style = MaterialTheme.typography.titleSmall)
                                 Text("You have version ${status.current}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                             }
+                            is AppUpdateStatus.Downloading -> {
+                                Text("Downloading version ${status.update.version}…", style = MaterialTheme.typography.titleSmall)
+                                Text("${status.progress}% downloaded", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                            is AppUpdateStatus.ReadyToInstall -> {
+                                Text("Version ${status.update.version} is ready", style = MaterialTheme.typography.titleSmall)
+                                Text("Tap Install now to open Android’s installer.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
                             AppUpdateStatus.Failed -> {
                                 Text("Couldn’t check for updates", style = MaterialTheme.typography.titleSmall)
                                 Text("Check your connection and try again.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
@@ -3756,12 +3830,38 @@ fun Settings(s: Store) {
                 when (val status = updateStatus) {
                     is AppUpdateStatus.Available -> Button(
                         onClick = {
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(status.update.releaseUrl))) }
-                                .onFailure { Toast.makeText(context, "Could not open the Bookshelf release page", Toast.LENGTH_SHORT).show() }
+                            val update = status.update
+                            updateScope.launch {
+                                updateStatus = AppUpdateStatus.Downloading(update, 0)
+                                runCatching {
+                                    val apk = downloadUpdateApk(context, update) { progress ->
+                                        updateStatus = AppUpdateStatus.Downloading(update, progress)
+                                    }
+                                    updateStatus = AppUpdateStatus.ReadyToInstall(update, apk)
+                                    requestInstallUpdate(context, apk)
+                                }.onFailure {
+                                    updateStatus = AppUpdateStatus.Failed
+                                    Toast.makeText(context, "Could not download the update. Check your connection and try again.", Toast.LENGTH_LONG).show()
+                                }
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                         shape = CircleShape
                     ) { Icon(Icons.Rounded.Download, null); Spacer(Modifier.width(8.dp)); Text("Update to ${status.update.version}") }
+                    is AppUpdateStatus.Downloading -> {
+                        LinearProgressIndicator(
+                            progress = { status.progress / 100f },
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape)
+                        )
+                    }
+                    is AppUpdateStatus.ReadyToInstall -> Button(
+                        onClick = {
+                            runCatching { requestInstallUpdate(context, status.apk) }
+                                .onFailure { Toast.makeText(context, "Could not open Android’s installer", Toast.LENGTH_SHORT).show() }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CircleShape
+                    ) { Icon(Icons.Rounded.InstallMobile, null); Spacer(Modifier.width(8.dp)); Text("Install now") }
                     AppUpdateStatus.Failed -> OutlinedButton(onClick = { updateCheck++ }, modifier = Modifier.fillMaxWidth(), shape = CircleShape) {
                         Icon(Icons.Rounded.Refresh, null); Spacer(Modifier.width(8.dp)); Text("Check again")
                     }
