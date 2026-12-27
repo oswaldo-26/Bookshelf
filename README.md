@@ -43,6 +43,17 @@ On macOS or Linux:
 
 The debug APK is written to `app/build/outputs/apk/debug/Bookshelf.apk`.
 
+## GitHub releases
+
+Push a semantic version tag such as `v1.0.1` to build a versioned APK and publish it as a downloadable asset on the repository’s GitHub Releases page:
+
+```sh
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+The workflow builds the debug variant and attaches `Bookshelf.apk` to the release. The APK is debug-signed, so installing a build signed by a different machine may require uninstalling the previous copy first.
+
 ## Technology
 
 - Kotlin and Jetpack Compose
