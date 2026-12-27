@@ -166,10 +166,12 @@ data class Book(
     val page: Int = 0,
     val marks: Set<Int> = emptySet(),
     val seen: Long = System.currentTimeMillis(),
-    val added: Long = System.currentTimeMillis()
+    val added: Long = System.currentTimeMillis(),
+    val seenPage: Int = page
 )
 
 data class ReadingSession(val started: Long, val ended: Long, val startPage: Int, val endPage: Int)
+private data class BookTimelineEvent(val time: Long, val label: String, val showTime: Boolean = true)
 
 data class WritingChapter(val id: String, val projectId: String, val title: String, val body: String)
 data class WritingProject(val id: String, val title: String, val chapterIds: List<String>, val updated: Long, val wordGoal: Int = 0)
@@ -264,7 +266,7 @@ class Store(private val c: Context) {
             books += Book(
                 o.getString("id"), o.getString("name"), o.getInt("pages"), o.getInt("page"),
                 (0 until m.length()).map { m.getInt(it) }.toSet(),
-                o.getLong("seen"), o.optLong("added", o.getLong("seen"))
+                o.getLong("seen"), o.optLong("added", o.getLong("seen")), o.optInt("seenPage", -1)
             )
         }
         fun loadMap(key: String, target: MutableMap<String, String>) {
@@ -283,6 +285,16 @@ class Store(private val c: Context) {
             val entries = sessionsObj.optJSONArray(id) ?: JSONArray()
             readingSessions[id] = (0 until entries.length()).mapNotNull { i ->
                 entries.optJSONObject(i)?.let { e -> ReadingSession(e.optLong("started"), e.optLong("ended"), e.optInt("startPage"), e.optInt("endPage")) }
+            }
+        }
+        for (index in books.indices) {
+            val book = books[index]
+            if (book.seenPage < 0) {
+                val nearbySession = readingSessions[book.id].orEmpty()
+                    .filter { it.started >= book.seen }
+                    .minByOrNull { it.started - book.seen }
+                    ?.takeIf { it.started - book.seen <= 30 * 60 * 1000L }
+                books[index] = book.copy(seenPage = nearbySession?.startPage ?: book.page)
             }
         }
         val pagesObj = JSONObject(p.getString("monthlyPages", "{}") ?: "{}")
@@ -312,7 +324,7 @@ class Store(private val c: Context) {
             a.put(
                 JSONObject().put("id", it.id).put("name", it.name).put("pages", it.pages)
                     .put("page", it.page).put("marks", JSONArray(it.marks)).put("seen", it.seen)
-                    .put("added", it.added)
+                    .put("added", it.added).put("seenPage", it.seenPage)
             )
         }
         p.edit().putString("books", a.toString()).putString("name", name).putInt("theme", theme)
@@ -958,7 +970,8 @@ fun App(s: Store) {
                 book = infoBook,
                 onBack = { info = null },
                 onRead = { page ->
-                    if (page != null) s.update(infoBook.copy(page = page))
+                    val openedPage = page ?: infoBook.page
+                    s.update(infoBook.copy(page = openedPage, seen = System.currentTimeMillis(), seenPage = openedPage))
                     s.recordOpen(infoBook.id)
                     info = null
                     open = infoBook.id
@@ -1111,7 +1124,9 @@ fun App(s: Store) {
                         q = if (searching) query else "",
                         onOpen = { id -> info = id },
                         onContinue = { id ->
-                            s.books.find { it.id == id }?.let { s.update(it.copy(seen = System.currentTimeMillis())) }
+                            s.books.find { it.id == id }?.let { book ->
+                                s.update(book.copy(seen = System.currentTimeMillis(), seenPage = book.page))
+                            }
                             s.recordOpen(id)
                             open = id
                         },
@@ -1734,8 +1749,7 @@ fun Library(
         } else {
             if (libraryLayout == 0) {
                 val rows = filteredBooks.chunked(2)
-                items(rows.size, key = { "row_$it" }) { rowIndex ->
-                    val rowBooks = rows[rowIndex]
+                items(rows, key = { rowBooks -> "row_${rowBooks.joinToString("_") { it.id }}" }) { rowBooks ->
                     Row(Modifier.fillMaxWidth().padding(bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         rowBooks.forEach { b ->
                             BookGridCard(
@@ -3503,16 +3517,16 @@ fun BookInfo(s: Store, book: Book, onBack: () -> Unit, onRead: (Int?) -> Unit) {
             val timelineEvents = buildList {
                 sessions.forEach { session ->
                     val minutes = ((session.ended - session.started) / 60_000L).coerceAtLeast(1L)
-                    add(session.ended to "Read for ${minutes} min · pages ${session.startPage + 1}–${session.endPage + 1}")
+                    add(BookTimelineEvent(session.ended, "Read for ${minutes} min · pages ${session.startPage + 1}–${session.endPage + 1}"))
                 }
-                if (book.seen > book.added) add(book.seen to "Last opened · page ${book.page + 1}")
+                if (book.seen > book.added) add(BookTimelineEvent(book.seen, "Last opened · page ${book.seenPage.coerceIn(0, book.pages.coerceAtLeast(1) - 1) + 1}"))
                 pageNotes.keys
                     .mapNotNull { it.substringAfterLast(":page:").toIntOrNull() }
                     .distinct()
                     .sorted()
-                    .forEach { add(book.seen to "Note saved · page ${it + 1}") }
-                add(book.added to "Added to your shelf")
-            }.sortedByDescending { it.first }
+                    .forEach { add(BookTimelineEvent(book.seen, "Note saved · page ${it + 1}", showTime = false)) }
+                add(BookTimelineEvent(book.added, "Added to your shelf", showTime = false))
+            }.sortedByDescending { it.time }
             SectionHeader("Reading timeline", "Your milestones for this book")
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -3521,18 +3535,18 @@ fun BookInfo(s: Store, book: Book, onBack: () -> Unit, onRead: (Int?) -> Unit) {
                 border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.35f))
             ) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    timelineEvents.forEachIndexed { index, (time, label) ->
+                    timelineEvents.forEachIndexed { index, event ->
                         Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                if (label.startsWith("Added")) Icons.Rounded.LibraryAdd else Icons.Rounded.History,
+                                if (event.label.startsWith("Added")) Icons.Rounded.LibraryAdd else Icons.Rounded.History,
                                 contentDescription = null,
                                 tint = colors.primary,
                                 modifier = Modifier.size(20.dp)
                             )
                             Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                                Text(label, style = MaterialTheme.typography.bodyMedium)
+                                Text(event.label, style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(time)),
+                                    SimpleDateFormat(if (event.showTime) "MMM d, yyyy · h:mm a" else "MMM d, yyyy", Locale.getDefault()).format(Date(event.time)),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = colors.onSurfaceVariant
                                 )
@@ -4088,6 +4102,12 @@ private fun createQuoteCard(
 
 @Composable
 fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
+    val readerView = LocalView.current
+    DisposableEffect(readerView) {
+        val wasKeepingScreenOn = readerView.keepScreenOn
+        readerView.keepScreenOn = true
+        onDispose { readerView.keepScreenOn = wasKeepingScreenOn }
+    }
     val pdf = remember(book.id) { Pdf(s.file(book.id)) }
     DisposableEffect(pdf) { onDispose { pdf.close() } }
     val safeInitial = book.page.coerceIn(0, (book.pages - 1).coerceAtLeast(0))

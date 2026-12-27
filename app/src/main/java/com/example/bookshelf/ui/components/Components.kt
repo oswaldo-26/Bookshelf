@@ -65,7 +65,8 @@ fun BookCoverImage(
     targetWidth: Int = 360
 ) {
     val key = "$cacheKey@$targetWidth"
-    val bitmap by produceState(initialValue = CoverCache.get(key), key, file) {
+    val bitmap by produceState<Bitmap?>(initialValue = null, key, file) {
+        value = CoverCache.get(key)
         if (value == null) {
             value = withContext(Dispatchers.IO) {
                 try {
