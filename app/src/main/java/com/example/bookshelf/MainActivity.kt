@@ -146,6 +146,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -173,6 +175,50 @@ data class WritingChapter(val id: String, val projectId: String, val title: Stri
 data class WritingProject(val id: String, val title: String, val chapterIds: List<String>, val updated: Long, val wordGoal: Int = 0)
 data class WritingRevision(val id: String, val title: String, val created: Long, val wordCount: Int, val preview: String = "")
 data class WritingRevisionContent(val title: String, val body: String)
+
+private data class AvailableAppUpdate(val version: String, val releaseUrl: String)
+private sealed interface AppUpdateStatus {
+    data object Checking : AppUpdateStatus
+    data class Current(val version: String) : AppUpdateStatus
+    data class Available(val current: String, val update: AvailableAppUpdate) : AppUpdateStatus
+    data object Failed : AppUpdateStatus
+}
+
+private suspend fun checkForAppUpdate(context: Context): AppUpdateStatus = withContext(Dispatchers.IO) {
+    val currentVersion = runCatching {
+        @Suppress("DEPRECATION")
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0"
+    }.getOrDefault("1.0")
+    val connection = (URL("https://api.github.com/repos/oswaldo-26/Bookshelf/releases/latest").openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 7000
+        readTimeout = 7000
+        setRequestProperty("Accept", "application/vnd.github+json")
+        setRequestProperty("User-Agent", "Bookshelf-Android")
+    }
+    try {
+        if (connection.responseCode !in 200..299) return@withContext AppUpdateStatus.Failed
+        val release = JSONObject(connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+        val version = release.optString("tag_name").trimStart('v', 'V')
+        val url = release.optString("html_url")
+        if (version.isBlank() || url.isBlank()) return@withContext AppUpdateStatus.Failed
+        val currentParts = currentVersion.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+        val updateParts = version.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+        val count = maxOf(currentParts.size, updateParts.size)
+        var comparison = 0
+        for (i in 0 until count) {
+            val currentPart = currentParts.getOrElse(i) { 0 }
+            val updatePart = updateParts.getOrElse(i) { 0 }
+            if (updatePart != currentPart) { comparison = updatePart.compareTo(currentPart); break }
+        }
+        if (comparison > 0) AppUpdateStatus.Available(currentVersion, AvailableAppUpdate(version, url))
+        else AppUpdateStatus.Current(currentVersion)
+    } catch (_: Exception) {
+        AppUpdateStatus.Failed
+    } finally {
+        connection.disconnect()
+    }
+}
 
 class Store(private val c: Context) {
     private val p = c.getSharedPreferences("shelf", 0)
@@ -3639,10 +3685,18 @@ fun Line(label: String, end: @Composable () -> Unit) =
 @Composable
 fun Settings(s: Store) {
     var confirmReset by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var updateCheck by remember { mutableIntStateOf(0) }
+    var updateStatus by remember { mutableStateOf<AppUpdateStatus>(AppUpdateStatus.Checking) }
     val themes = listOf("Auto", "Light", "Dark")
     val tones = listOf("White", "Sepia", "Dark")
     val animations = listOf("3D", "Slide", "Fade", "None")
     val colors = MaterialTheme.colorScheme
+
+    LaunchedEffect(updateCheck) {
+        updateStatus = AppUpdateStatus.Checking
+        updateStatus = checkForAppUpdate(context)
+    }
 
     Column(
         modifier = Modifier
@@ -3657,6 +3711,51 @@ fun Settings(s: Store) {
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant
         )
+
+        SectionHeader("App updates", "Check for the latest Bookshelf release")
+        SettingsGroup {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.SystemUpdateAlt, null, tint = colors.primary, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        when (val status = updateStatus) {
+                            AppUpdateStatus.Checking -> {
+                                Text("Checking for updates…", style = MaterialTheme.typography.titleSmall)
+                                Text("Looking for a newer GitHub release", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                            is AppUpdateStatus.Current -> {
+                                Text("Bookshelf is up to date", style = MaterialTheme.typography.titleSmall)
+                                Text("Current version ${status.version}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                            is AppUpdateStatus.Available -> {
+                                Text("Version ${status.update.version} is available", style = MaterialTheme.typography.titleSmall)
+                                Text("You have version ${status.current}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                            AppUpdateStatus.Failed -> {
+                                Text("Couldn’t check for updates", style = MaterialTheme.typography.titleSmall)
+                                Text("Check your connection and try again.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+                when (val status = updateStatus) {
+                    is AppUpdateStatus.Available -> Button(
+                        onClick = {
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(status.update.releaseUrl))) }
+                                .onFailure { Toast.makeText(context, "Could not open the Bookshelf release page", Toast.LENGTH_SHORT).show() }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CircleShape
+                    ) { Icon(Icons.Rounded.Download, null); Spacer(Modifier.width(8.dp)); Text("Update to ${status.update.version}") }
+                    AppUpdateStatus.Failed -> OutlinedButton(onClick = { updateCheck++ }, modifier = Modifier.fillMaxWidth(), shape = CircleShape) {
+                        Icon(Icons.Rounded.Refresh, null); Spacer(Modifier.width(8.dp)); Text("Check again")
+                    }
+                    is AppUpdateStatus.Current -> TextButton(onClick = { updateCheck++ }, modifier = Modifier.align(Alignment.End)) { Text("Check again") }
+                    else -> Unit
+                }
+            }
+        }
 
         SectionHeader("Appearance", "Theme, dynamic color, and mood")
         SettingsGroup {

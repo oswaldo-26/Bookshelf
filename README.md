@@ -13,6 +13,7 @@ Bookshelf is an Android app for reading PDFs and writing book-length manuscripts
 - Browse a PDF’s table of contents and page thumbnails.
 - Adjust page tone, brightness, margins, page-turn animation, and zoom. Zoomed pages can be panned and their position locked.
 - View reading activity and analytics in Profile.
+- Check for newer app versions in Settings and open the matching GitHub release.
 
 ### Writing
 
