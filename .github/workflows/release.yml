@@ -49,7 +49,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          tag="$GITHUB_REF_NAME"
+          gh release create "$tag" \
             app/build/outputs/apk/debug/Bookshelf.apk \
-            --title "Bookshelf $GITHUB_REF_NAME" \
+            --draft \
+            --title "Bookshelf $tag" \
             --generate-notes
+
+          release_notes="$(gh release view "$tag" --json body --jq '.body')"
+          readme_file="$RUNNER_TEMP/README-${tag}.md"
+          {
+            printf '# Bookshelf %s\n\n' "$tag"
+            printf 'APK: `Bookshelf.apk`\n\n'
+            printf '## Features and fixes\n\n'
+            if [[ -n "$release_notes" ]]; then
+              printf '%s\n' "$release_notes"
+            else
+              printf 'No feature or fix notes were generated for this release.\n'
+            fi
+            printf '\n## Install\n\n'
+            printf 'Download `Bookshelf.apk` from this release and install it on an Android device. The APK is debug-signed.\n'
+          } > "$readme_file"
+
+          gh release upload "$tag" "$readme_file"
+          gh release edit "$tag" --draft=false
