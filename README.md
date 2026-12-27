@@ -46,7 +46,7 @@ The debug APK is written to `app/build/outputs/apk/debug/Bookshelf.apk`.
 
 ## GitHub releases
 
-Push a semantic version tag such as `v1.0.1` to build a versioned APK and publish it on the repository’s GitHub Releases page. Each release also includes a version-specific `README-vX.Y.Z.md` asset with generated feature and fix notes:
+Push a semantic version tag such as `v1.0.1` to build a versioned APK and publish it on the repository’s GitHub Releases page. Each release renders the version-specific README directly in its description and also attaches it as a `README-vX.Y.Z.md` asset. The README lists commits since the prior version tag as feature and fix notes:
 
 ```sh
 git tag v1.0.1
