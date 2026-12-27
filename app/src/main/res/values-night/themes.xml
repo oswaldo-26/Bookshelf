@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Bookshelf" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#161310</item>
+    </style>
+</resources>

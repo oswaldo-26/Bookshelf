@@ -1,0 +1,22 @@
+# Android Studio and Gradle
+.gradle/
+.gradle-local/
+.kotlin/
+.idea/
+local.properties
+build/
+app/build/
+*.iml
+
+# Generated packages and local device logs
+*.apk
+*.aab
+emulator-start.log
+emulator-error.log
+
+# Conversation attachments are local inputs, not app source
+.codex-attachments/
+
+# Operating system files
+.DS_Store
+Thumbs.db
