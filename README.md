@@ -46,14 +46,14 @@ The debug APK is written to `app/build/outputs/apk/debug/Bookshelf.apk`.
 
 ## GitHub releases
 
-Push a semantic version tag such as `v1.0.1` to build a versioned APK and publish it on the repository’s GitHub Releases page. Each release renders the version-specific README directly in its description and also attaches it as a `README-vX.Y.Z.md` asset. The README lists commits since the prior version tag as feature and fix notes:
+Push a semantic version tag such as `v1.0.1` to build a versioned APK and publish it on the repository’s GitHub Releases page. Before publishing, configure the `BOOKSHELF_SIGNING_BUNDLE` Actions secret with the stable Android signing bundle. Each release renders the version-specific README directly in its description and also attaches it as a `README-vX.Y.Z.md` asset. The README lists commits since the prior version tag as feature and fix notes:
 
 ```sh
 git tag v1.0.1
 git push origin v1.0.1
 ```
 
-The workflow builds the debug variant and attaches `Bookshelf.apk` to the release. The APK is debug-signed, so installing a build signed by a different machine may require uninstalling the previous copy first.
+The workflow builds a release APK and attaches `Bookshelf.apk` to the release. Releases signed with the configured stable key can install over earlier releases signed with that same key.
 
 ## Technology
 

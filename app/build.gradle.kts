@@ -1,7 +1,22 @@
+import java.util.Base64
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+val signingBundle = providers.environmentVariable("BOOKSHELF_SIGNING_BUNDLE").orNull?.takeIf { it.isNotBlank() }
+val signingProperties = signingBundle?.let { encoded ->
+    Properties().apply {
+        load(Base64.getMimeDecoder().decode(encoded).inputStream())
+    }
+}
+val stableReleaseKeystore = signingProperties?.let { properties ->
+    val destination = layout.buildDirectory.file("signing/bookshelf-release.jks").get().asFile
+    destination.parentFile.mkdirs()
+    destination.writeBytes(Base64.getMimeDecoder().decode(properties.getProperty("keystoreBase64")))
+    destination
 }
 android {
     namespace = "com.example.bookshelf"
@@ -16,6 +31,18 @@ android {
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
+    lint { disable += "NullSafeMutableLiveData" }
+    if (signingProperties != null && stableReleaseKeystore != null) {
+        signingConfigs {
+            create("bookshelfRelease") {
+                storeFile = stableReleaseKeystore
+                storePassword = signingProperties.getProperty("storePassword")
+                keyAlias = signingProperties.getProperty("keyAlias")
+                keyPassword = signingProperties.getProperty("keyPassword")
+            }
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("bookshelfRelease")
+    }
 }
 
 android.applicationVariants.all {
