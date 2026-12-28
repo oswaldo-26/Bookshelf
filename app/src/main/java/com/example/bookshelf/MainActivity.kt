@@ -55,9 +55,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -159,6 +160,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -167,8 +169,11 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import android.util.Xml
 import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import org.xmlpull.v1.XmlPullParser
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -438,12 +443,94 @@ private fun buildRichEditorAnnotatedString(text: String, markerColor: Color, quo
     applySpans(0, text.length)
 }
 
+private fun buildRichHiddenTransformedText(text: String, quoteColor: Color): TransformedText {
+    if (text.isEmpty()) return TransformedText(AnnotatedString(""), OffsetMapping.Identity)
+    val hidden = BooleanArray(text.length)
+    val styles = mutableListOf<Triple<Int, Int, SpanStyle>>()
+
+    var lineStart = 0
+    while (lineStart <= text.length) {
+        val nextNewline = text.indexOf('\n', lineStart)
+        val lineEnd = if (nextNewline >= 0) nextNewline else text.length
+        val line = text.substring(lineStart, lineEnd)
+        val block = parseRichBlockLine(line)
+        if (block.prefixLength > 0) {
+            for (k in lineStart until (lineStart + block.prefixLength).coerceAtMost(text.length)) {
+                hidden[k] = true
+            }
+        }
+        val contentStart = lineStart + block.prefixLength
+        when (block.type) {
+            "h1" -> styles += Triple(contentStart, lineEnd, SpanStyle(fontSize = 1.45.em, fontWeight = FontWeight.Bold))
+            "h2" -> styles += Triple(contentStart, lineEnd, SpanStyle(fontSize = 1.28.em, fontWeight = FontWeight.Bold))
+            "h3" -> styles += Triple(contentStart, lineEnd, SpanStyle(fontSize = 1.14.em, fontWeight = FontWeight.Bold))
+            "quote" -> styles += Triple(contentStart, lineEnd, SpanStyle(color = quoteColor, fontStyle = FontStyle.Italic))
+        }
+        if (nextNewline < 0) break
+        lineStart = nextNewline + 1
+    }
+
+    fun collectInline(rangeStart: Int, rangeEnd: Int) {
+        if (rangeStart >= rangeEnd) return
+        val slice = text.substring(rangeStart, rangeEnd)
+        findRichMarkerSpans(slice).forEach { span ->
+            val os = rangeStart + span.openStart
+            val oe = rangeStart + span.openEnd
+            val cs = rangeStart + span.closeStart
+            val ce = rangeStart + span.closeEnd
+            for (k in os until oe) hidden[k] = true
+            for (k in cs until ce) hidden[k] = true
+            when (span.marker) {
+                "**" -> styles += Triple(oe, cs, SpanStyle(fontWeight = FontWeight.Bold))
+                "*" -> styles += Triple(oe, cs, SpanStyle(fontStyle = FontStyle.Italic))
+                "__" -> styles += Triple(oe, cs, SpanStyle(textDecoration = TextDecoration.Underline))
+                "~~" -> styles += Triple(oe, cs, SpanStyle(textDecoration = TextDecoration.LineThrough))
+            }
+            collectInline(oe, cs)
+        }
+    }
+    collectInline(0, text.length)
+
+    val origToTrans = IntArray(text.length + 1)
+    val visibleText = StringBuilder(text.length)
+    val transToOrigList = IntArray(text.length + 1)
+    var t = 0
+    for (o in 0 until text.length) {
+        origToTrans[o] = t
+        if (!hidden[o]) {
+            visibleText.append(text[o])
+            transToOrigList[t] = o
+            t++
+        }
+    }
+    origToTrans[text.length] = t
+    transToOrigList[t] = text.length
+
+    val annotated = buildAnnotatedString {
+        append(visibleText.toString())
+        styles.forEach { (start, end, style) ->
+            val ms = origToTrans[start.coerceIn(0, text.length)]
+            val me = origToTrans[end.coerceIn(0, text.length)]
+            if (ms < me) addStyle(style, ms, me)
+        }
+    }
+
+    val transLength = t
+    val mapping = object : OffsetMapping {
+        override fun originalToTransformed(offset: Int): Int =
+            origToTrans[offset.coerceIn(0, text.length)]
+
+        override fun transformedToOriginal(offset: Int): Int =
+            transToOrigList[offset.coerceIn(0, transLength)]
+    }
+    return TransformedText(annotated, mapping)
+}
+
 private class RichTextVisualTransformation(
-    private val markerColor: Color,
     private val quoteColor: Color
 ) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText =
-        TransformedText(buildRichEditorAnnotatedString(text.text, markerColor, quoteColor), OffsetMapping.Identity)
+        buildRichHiddenTransformedText(text.text, quoteColor)
 }
 
 private fun parseRichTextRuns(text: String): List<StyledTextRun> {
@@ -490,6 +577,223 @@ private fun buildRichReadingAnnotatedString(text: String): AnnotatedString = bui
         if (run.bold || run.italic || run.underline || run.strike) {
             addStyle(richTextSpanStyle(run.bold, run.italic, run.underline, run.strike), start, length)
         }
+    }
+}
+
+private data class ImportedWritingDoc(
+    val title: String,
+    val chapters: List<Pair<String, String>>
+)
+
+private fun parseDocxToWritingChapters(bytes: ByteArray, fallbackTitle: String): List<Pair<String, String>> {
+    var documentXml: ByteArray? = null
+    ZipInputStream(bytes.inputStream()).use { zip ->
+        while (true) {
+            val entry = zip.nextEntry ?: break
+            if (entry.name.equals("word/document.xml", ignoreCase = true)) {
+                documentXml = zip.readBytes()
+                zip.closeEntry()
+                break
+            }
+            zip.closeEntry()
+        }
+    }
+    val xmlBytes = documentXml ?: error("No document.xml found in DOCX file")
+    val parser = Xml.newPullParser()
+    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+    parser.setInput(xmlBytes.inputStream(), "UTF-8")
+
+    data class ParsedParagraph(
+        val text: String,
+        val pageBreakBefore: Boolean,
+        val headingLevel: Int,
+        val isQuote: Boolean
+    )
+
+    val paragraphs = mutableListOf<ParsedParagraph>()
+    var inParagraph = false
+    var inPPr = false
+    var inRun = false
+    var inRPr = false
+    var inText = false
+    var pageBreakBefore = false
+    var headingLevel = 0
+    var isQuote = false
+    var runBold = false
+    var runItalic = false
+    var runUnderline = false
+    var runStrike = false
+    var runSize = 0
+    val paraBuilder = StringBuilder()
+    val runTextBuilder = StringBuilder()
+
+    fun localName(name: String?): String = name.orEmpty().substringAfter(':')
+
+    fun flushRun() {
+        val raw = runTextBuilder.toString()
+        runTextBuilder.setLength(0)
+        if (raw.isEmpty()) return
+        val leading = raw.takeWhile { it.isWhitespace() }
+        val trailing = raw.takeLastWhile { it.isWhitespace() }
+        val core = raw.trim()
+        if (core.isEmpty()) {
+            paraBuilder.append(raw)
+            return
+        }
+        var styled = core
+        if (headingLevel == 0 && !isQuote) {
+            if (runStrike) styled = "~~$styled~~"
+            if (runUnderline) styled = "__${styled}__"
+            if (runItalic) styled = "*$styled*"
+            if (runBold) styled = "**$styled**"
+        }
+        paraBuilder.append(leading).append(styled).append(trailing)
+    }
+
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+        when (event) {
+            XmlPullParser.START_TAG -> when (localName(parser.name)) {
+                "p" -> {
+                    inParagraph = true
+                    pageBreakBefore = false
+                    headingLevel = 0
+                    isQuote = false
+                    paraBuilder.setLength(0)
+                }
+                "pPr" -> if (inParagraph) inPPr = true
+                "pageBreakBefore" -> if (inPPr) pageBreakBefore = true
+                "pStyle" -> if (inPPr) {
+                    val styleVal = (0 until parser.attributeCount)
+                        .firstOrNull { localName(parser.getAttributeName(it)) == "val" }
+                        ?.let { parser.getAttributeValue(it) }
+                        .orEmpty()
+                    headingLevel = when {
+                        styleVal.equals("Heading1", ignoreCase = true) || styleVal.equals("Title", ignoreCase = true) -> 1
+                        styleVal.equals("Heading2", ignoreCase = true) -> 2
+                        styleVal.equals("Heading3", ignoreCase = true) -> 3
+                        else -> headingLevel
+                    }
+                    if (styleVal.contains("Quote", ignoreCase = true)) isQuote = true
+                }
+                "ind" -> if (inPPr) {
+                    val left = (0 until parser.attributeCount)
+                        .firstOrNull { localName(parser.getAttributeName(it)) == "left" }
+                        ?.let { parser.getAttributeValue(it).toIntOrNull() } ?: 0
+                    if (left >= 400) isQuote = true
+                }
+                "r" -> if (inParagraph) {
+                    inRun = true
+                    runBold = false
+                    runItalic = false
+                    runUnderline = false
+                    runStrike = false
+                    runSize = 0
+                    runTextBuilder.setLength(0)
+                }
+                "rPr" -> if (inRun) inRPr = true
+                "b" -> if (inRPr) runBold = true
+                "i" -> if (inRPr) runItalic = true
+                "u" -> if (inRPr) runUnderline = true
+                "strike" -> if (inRPr) runStrike = true
+                "sz" -> if (inRPr) {
+                    runSize = (0 until parser.attributeCount)
+                        .firstOrNull { localName(parser.getAttributeName(it)) == "val" }
+                        ?.let { parser.getAttributeValue(it).toIntOrNull() } ?: 0
+                }
+                "t" -> if (inRun) inText = true
+                "tab" -> if (inRun) runTextBuilder.append('\t')
+                "br" -> if (inRun) runTextBuilder.append('\n')
+            }
+            XmlPullParser.TEXT -> if (inText) runTextBuilder.append(parser.text)
+            XmlPullParser.END_TAG -> when (localName(parser.name)) {
+                "t" -> inText = false
+                "rPr" -> inRPr = false
+                "r" -> {
+                    flushRun()
+                    inRun = false
+                }
+                "pPr" -> inPPr = false
+                "p" -> {
+                    val line = paraBuilder.toString()
+                    val inferredHeading = if (headingLevel > 0) headingLevel else when {
+                        !isQuote && pageBreakBefore && line.isNotBlank() -> 0
+                        !isQuote && runSize >= 36 && line.isNotBlank() -> 1
+                        !isQuote && runSize >= 32 && line.isNotBlank() -> 2
+                        !isQuote && runSize >= 28 && line.isNotBlank() -> 3
+                        else -> 0
+                    }
+                    paragraphs += ParsedParagraph(line, pageBreakBefore, inferredHeading, isQuote)
+                    inParagraph = false
+                }
+            }
+        }
+        event = parser.next()
+    }
+
+    val hasChapterBreaks = paragraphs.any { it.pageBreakBefore && it.text.isNotBlank() }
+    if (!hasChapterBreaks) {
+        val body = paragraphs.joinToString("\n") { p ->
+            when {
+                p.text.isBlank() -> ""
+                p.headingLevel == 1 -> "# ${p.text.trim()}"
+                p.headingLevel == 2 -> "## ${p.text.trim()}"
+                p.headingLevel == 3 -> "### ${p.text.trim()}"
+                p.isQuote -> "> ${p.text.trim()}"
+                else -> p.text
+            }
+        }.trimEnd()
+        return listOf(fallbackTitle to body)
+    }
+
+    val chapters = mutableListOf<Pair<String, String>>()
+    var currentTitle: String? = null
+    val currentBody = mutableListOf<String>()
+    fun flushChapter() {
+        val title = currentTitle
+        if (title != null) {
+            chapters += title to currentBody.joinToString("\n").trimEnd()
+        }
+        currentBody.clear()
+    }
+    for (p in paragraphs) {
+        if (p.pageBreakBefore && p.text.isNotBlank()) {
+            flushChapter()
+            currentTitle = p.text.trim().replace(Regex("^\\*+|\\*+$"), "").ifBlank { fallbackTitle }
+        } else if (currentTitle != null) {
+            currentBody += when {
+                p.text.isBlank() -> ""
+                p.headingLevel == 1 -> "# ${p.text.trim()}"
+                p.headingLevel == 2 -> "## ${p.text.trim()}"
+                p.headingLevel == 3 -> "### ${p.text.trim()}"
+                p.isQuote -> "> ${p.text.trim()}"
+                else -> p.text
+            }
+        }
+    }
+    flushChapter()
+    return if (chapters.isNotEmpty()) chapters else listOf(fallbackTitle to "")
+}
+
+private suspend fun readImportedWritingDocument(context: Context, uri: Uri): ImportedWritingDoc = withContext(Dispatchers.IO) {
+    val resolver = context.contentResolver
+    val displayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0) else null
+    }.orEmpty().ifBlank { "Imported draft" }
+    val baseTitle = displayName.substringBeforeLast('.').trim().ifBlank { "Imported draft" }
+    val mime = resolver.getType(uri).orEmpty()
+    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: error("Could not read selected file")
+    val isDocx = mime.contains("wordprocessingml", ignoreCase = true) ||
+        displayName.endsWith(".docx", ignoreCase = true) ||
+        (bytes.size >= 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte() && bytes[2] == 3.toByte() && bytes[3] == 4.toByte())
+    if (isDocx) {
+        ImportedWritingDoc(baseTitle, parseDocxToWritingChapters(bytes, baseTitle))
+    } else {
+        val text = String(bytes, Charsets.UTF_8)
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+        ImportedWritingDoc(baseTitle, listOf(baseTitle to text))
     }
 }
 
@@ -783,13 +1087,187 @@ class Store(private val c: Context) {
         return writingWordCounts[projectId] ?: 0
     }
 
+    private fun chapterNotesFile(id: String) = File(File(writingDirectory, "notes"), "$id.txt")
+
+    fun loadWritingChapterNotes(chapterId: String): String =
+        chapterNotesFile(chapterId).takeIf { it.exists() }?.readText(Charsets.UTF_8).orEmpty()
+
+    fun saveWritingChapterNotes(chapterId: String, notes: String) {
+        val clean = notes.trim()
+        val file = chapterNotesFile(chapterId)
+        if (clean.isEmpty()) file.delete() else writeAtomically(file, clean)
+    }
+
+    fun exportBackupZip(output: OutputStream) {
+        save()
+        ZipOutputStream(output).use { zip ->
+            val prefsObj = JSONObject()
+            p.all.forEach { (key, value) ->
+                val typed = JSONObject()
+                when (value) {
+                    is Boolean -> typed.put("t", "b").put("v", value)
+                    is Int -> typed.put("t", "i").put("v", value)
+                    is Long -> typed.put("t", "l").put("v", value)
+                    is Float -> typed.put("t", "f").put("v", value.toDouble())
+                    is String -> typed.put("t", "s").put("v", value)
+                }
+                if (typed.has("t")) prefsObj.put(key, typed)
+            }
+            zip.putNextEntry(ZipEntry("preferences.json"))
+            zip.write(prefsObj.toString().toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+
+            if (writingDirectory.exists()) {
+                val base = writingDirectory.canonicalPath
+                writingDirectory.walkTopDown().filter { it.isFile }.forEach { file ->
+                    val rel = file.canonicalPath.removePrefix(base).trimStart(File.separatorChar).replace(File.separatorChar, '/')
+                    if (rel.isNotBlank()) {
+                        zip.putNextEntry(ZipEntry("writing/$rel"))
+                        file.inputStream().use { it.copyTo(zip) }
+                        zip.closeEntry()
+                    }
+                }
+            }
+        }
+    }
+
+    fun restoreBackupZip(input: InputStream) {
+        val writingBase = writingDirectory.canonicalFile
+        var restoredPrefs: JSONObject? = null
+        var hasWritingEntries = false
+        val tempWriting = File(c.filesDir, "writing_restore_tmp").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val tempBase = tempWriting.canonicalFile
+        try {
+            ZipInputStream(input).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val name = entry.name
+                    if (!entry.isDirectory) {
+                        if (name == "preferences.json") {
+                            restoredPrefs = JSONObject(String(zip.readBytes(), Charsets.UTF_8))
+                        } else if (name.startsWith("writing/")) {
+                            val rel = name.removePrefix("writing/")
+                            val dest = File(tempWriting, rel).canonicalFile
+                            if (dest.path.startsWith(tempBase.path + File.separator)) {
+                                dest.parentFile?.mkdirs()
+                                dest.outputStream().use { out -> zip.copyTo(out) }
+                                hasWritingEntries = true
+                            }
+                        }
+                    }
+                    zip.closeEntry()
+                }
+            }
+            val prefs = restoredPrefs ?: if (hasWritingEntries) null else error("Not a valid Bookshelf backup")
+            if (prefs != null) {
+                val editor = p.edit()
+                prefs.keys().forEach { key ->
+                    val typed = prefs.optJSONObject(key) ?: return@forEach
+                    when (typed.optString("t")) {
+                        "b" -> editor.putBoolean(key, typed.optBoolean("v"))
+                        "i" -> editor.putInt(key, typed.optInt("v"))
+                        "l" -> editor.putLong(key, typed.optLong("v"))
+                        "f" -> editor.putFloat(key, typed.optDouble("v").toFloat())
+                        "s" -> editor.putString(key, typed.optString("v"))
+                    }
+                }
+                editor.apply()
+                reloadPreferencesIntoState()
+            }
+            if (hasWritingEntries) {
+                if (writingBase.exists()) writingBase.deleteRecursively()
+                writingBase.mkdirs()
+                tempWriting.walkTopDown().filter { it.isFile }.forEach { src ->
+                    val rel = src.canonicalPath.removePrefix(tempBase.canonicalPath).trimStart(File.separatorChar)
+                    val dest = File(writingBase, rel)
+                    dest.parentFile?.mkdirs()
+                    src.copyTo(dest, overwrite = true)
+                }
+                loadWritingIndex()
+            }
+        } finally {
+            tempWriting.deleteRecursively()
+        }
+    }
+
+    private fun reloadPreferencesIntoState() {
+        name = p.getString("name", "")!!
+        theme = p.getInt("theme", 0)
+        dynamicColor = p.getBoolean("dynamicColor", false)
+        tone = p.getInt("tone", 0)
+        swipe = p.getBoolean("swipe", true)
+        verticalReading = p.getBoolean("verticalReading", false)
+        byName = p.getBoolean("byName", false)
+        accent = p.getInt("accent", 0)
+        pageAnimation = p.getInt("pageAnimation", 0)
+        tapNavigation = p.getBoolean("tapNavigation", true)
+        readerMargin = p.getFloat("readerMargin", 8f)
+        readerBrightness = p.getFloat("readerBrightness", 1f)
+        writingFont = p.getInt("writingFont", 0)
+        writingAlign = p.getInt("writingAlign", 0)
+        onboardingComplete = p.getBoolean("onboardingComplete", false)
+        scanFolderUri = p.getString("scanFolderUri", null)
+        scanSubfolders = p.getBoolean("scanSubfolders", true)
+
+        books.clear()
+        val a = JSONArray(p.getString("books", "[]") ?: "[]")
+        for (i in 0 until a.length()) a.getJSONObject(i).let { o ->
+            val m = o.getJSONArray("marks")
+            books += Book(
+                o.getString("id"), o.getString("name"), o.getInt("pages"), o.getInt("page"),
+                (0 until m.length()).map { m.getInt(it) }.toSet(),
+                o.getLong("seen"), o.optLong("added", o.getLong("seen")), o.optInt("seenPage", -1)
+            )
+        }
+        fun loadMap(k: String, target: MutableMap<String, String>) {
+            target.clear()
+            val obj = JSONObject(p.getString(k, "{}") ?: "{}")
+            obj.keys().forEach { target[it] = obj.optString(it) }
+        }
+        loadMap("genres", genres)
+        loadMap("authors", authors)
+        loadMap("descriptions", descriptions)
+        loadMap("notes", notes)
+        loadMap("highlights", highlights)
+        loadMap("importedFolderUris", importedFolderUris)
+        openedCounts.clear()
+        JSONObject(p.getString("openedCounts", "{}") ?: "{}").let { obj -> obj.keys().forEach { openedCounts[it] = obj.optInt(it) } }
+        readingSessions.clear()
+        val sessionsObj = JSONObject(p.getString("readingSessions", "{}") ?: "{}")
+        sessionsObj.keys().forEach { id ->
+            val entries = sessionsObj.optJSONArray(id) ?: JSONArray()
+            readingSessions[id] = (0 until entries.length()).mapNotNull { i ->
+                entries.optJSONObject(i)?.let { e -> ReadingSession(e.optLong("started"), e.optLong("ended"), e.optInt("startPage"), e.optInt("endPage")) }
+            }
+        }
+        monthlyPages.clear()
+        JSONObject(p.getString("monthlyPages", "{}") ?: "{}").let { obj -> obj.keys().forEach { monthlyPages[it] = obj.optInt(it) } }
+        monthlySeconds.clear()
+        JSONObject(p.getString("monthlySeconds", "{}") ?: "{}").let { obj -> obj.keys().forEach { monthlySeconds[it] = obj.optLong(it) } }
+        collections.clear()
+        val savedCollections = JSONObject(p.getString("collections", "{}") ?: "{}")
+        savedCollections.keys().forEach { key ->
+            val ids = savedCollections.optJSONArray(key) ?: JSONArray()
+            collections[key] = (0 until ids.length()).map { ids.getString(it) }.toSet()
+        }
+        series.clear()
+        val savedSeries = JSONObject(p.getString("series", "{}") ?: "{}")
+        savedSeries.keys().forEach { key ->
+            val ids = savedSeries.optJSONArray(key) ?: JSONArray()
+            series[key] = (0 until ids.length()).map { ids.getString(it) }
+        }
+    }
+
     fun writingChapterPreview(chapterId: String): String = chapterFile(chapterId).takeIf { it.exists() }
         ?.let { file -> runCatching { file.reader(Charsets.UTF_8).use { reader -> CharArray(512).let { buffer -> val count = reader.read(buffer); if (count > 0) String(buffer, 0, count) else "" } } }.getOrDefault("") }
         ?.replace(Regex("\\s+"), " ")?.trim()?.take(110).orEmpty()
 
     fun deleteWritingProject(projectId: String) {
         val project = writingProjects.firstOrNull { it.id == projectId } ?: return
-        project.chapterIds.forEach { id -> chapterFile(id).delete(); revisionDirectory(id).deleteRecursively(); writingChapterTitles.remove(id); writingChapterProjects.remove(id) }
+        project.chapterIds.forEach { id -> chapterFile(id).delete(); chapterNotesFile(id).delete(); revisionDirectory(id).deleteRecursively(); writingChapterTitles.remove(id); writingChapterProjects.remove(id) }
         writingWordCounts.remove(projectId)
         writingProjects.removeAll { it.id == projectId }
         saveWritingIndex()
@@ -814,7 +1292,7 @@ class Store(private val c: Context) {
         val project = writingProjects[index]
         if (chapterId !in project.chapterIds) return
         val removedWords = writingChapterWordCount(chapterId)
-        chapterFile(chapterId).delete(); revisionDirectory(chapterId).deleteRecursively(); writingChapterTitles.remove(chapterId); writingChapterProjects.remove(chapterId)
+        chapterFile(chapterId).delete(); chapterNotesFile(chapterId).delete(); revisionDirectory(chapterId).deleteRecursively(); writingChapterTitles.remove(chapterId); writingChapterProjects.remove(chapterId)
         writingWordCounts[projectId] = ((writingWordCounts[projectId] ?: 0) - removedWords).coerceAtLeast(0)
         writingProjects[index] = project.copy(chapterIds = project.chapterIds - chapterId, updated = System.currentTimeMillis())
         saveWritingIndex()
@@ -2823,9 +3301,73 @@ fun WritingWorkspace(
     var selectedProjectId by remember { mutableStateOf<String?>(null) }
     var selectedChapterId by remember { mutableStateOf<String?>(null) }
     var createProjectOpen by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val project = s.writingProjects.firstOrNull { it.id == selectedProjectId }
     val chapter = selectedChapterId?.let(s::loadWritingChapter)
+    val importMimeTypes = remember {
+        arrayOf(
+            "text/plain",
+            "text/markdown",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/octet-stream"
+        )
+    }
+    val importBookLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                runCatching { readImportedWritingDocument(context, uri) }
+                    .onSuccess { doc ->
+                        val projectId = s.createWritingProject(doc.title)
+                        val createdProject = s.writingProjects.firstOrNull { it.id == projectId }
+                        val firstChapterId = createdProject?.chapterIds?.firstOrNull()
+                        doc.chapters.forEachIndexed { index, (chapterTitle, chapterBody) ->
+                            val targetId = if (index == 0 && firstChapterId != null) firstChapterId
+                            else s.addWritingChapter(projectId)
+                            if (targetId != null) {
+                                s.saveWritingChapter(targetId, chapterTitle, chapterBody)
+                            }
+                        }
+                        selectedProjectId = projectId
+                        selectedChapterId = if (doc.chapters.size == 1) firstChapterId else null
+                        Toast.makeText(context, "Imported ‘${doc.title}’", Toast.LENGTH_SHORT).show()
+                    }
+                    .onFailure {
+                        Toast.makeText(context, "Could not import file. Try a .txt, .md, or .docx file.", Toast.LENGTH_LONG).show()
+                    }
+            }
+        }
+    }
+    val importChapterLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val activeProject = s.writingProjects.firstOrNull { it.id == selectedProjectId }
+        if (uri != null && activeProject != null) {
+            scope.launch {
+                runCatching { readImportedWritingDocument(context, uri) }
+                    .onSuccess { doc ->
+                        var firstCreatedId: String? = null
+                        doc.chapters.forEach { (chapterTitle, chapterBody) ->
+                            val chapterId = s.addWritingChapter(activeProject.id)
+                            if (chapterId != null) {
+                                if (firstCreatedId == null) firstCreatedId = chapterId
+                                s.saveWritingChapter(chapterId, chapterTitle, chapterBody)
+                            }
+                        }
+                        selectedChapterId = if (doc.chapters.size == 1) firstCreatedId else null
+                        val count = doc.chapters.size
+                        Toast.makeText(
+                            context,
+                            if (count == 1) "Imported chapter ‘${doc.chapters.first().first}’"
+                            else "Imported $count chapters",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    .onFailure {
+                        Toast.makeText(context, "Could not import file. Try a .txt, .md, or .docx file.", Toast.LENGTH_LONG).show()
+                    }
+            }
+        }
+    }
 
     LaunchedEffect(selectedChapterId) { onEditorVisibility(selectedChapterId != null) }
     BackHandler(enabled = chapter != null) { selectedChapterId = null }
@@ -2849,6 +3391,10 @@ fun WritingWorkspace(
                     Text("Write", style = MaterialTheme.typography.headlineLarge, color = colors.onSurface)
                     Text("Your book projects", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
+                OutlinedButton(onClick = { importBookLauncher.launch(importMimeTypes) }, shape = CircleShape) {
+                    Icon(Icons.Rounded.FileOpen, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(5.dp)); Text("Import")
+                }
+                Spacer(Modifier.width(8.dp))
                 Button(onClick = { createProjectOpen = true }, shape = CircleShape) {
                     Icon(Icons.Rounded.Add, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("New book")
                 }
@@ -2920,6 +3466,7 @@ fun WritingWorkspace(
                     var menuOpen by remember(project.id) { mutableStateOf(false) }
                     IconButton(onClick = { menuOpen = true }) { Icon(Icons.Rounded.MoreVert, "Book project options") }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(text = { Text("Import chapter") }, leadingIcon = { Icon(Icons.Rounded.FileOpen, null) }, onClick = { menuOpen = false; importChapterLauncher.launch(importMimeTypes) })
                         DropdownMenuItem(text = { Text("Rename book") }, leadingIcon = { Icon(Icons.Rounded.Edit, null) }, onClick = { menuOpen = false; renameOpen = true })
                     DropdownMenuItem(text = { Text(if (project.wordGoal > 0) "Change word goal" else "Set word goal") }, leadingIcon = { Icon(Icons.Rounded.Flag, null) }, onClick = { menuOpen = false; wordGoalOpen = true })
                     if (project.wordGoal > 0) DropdownMenuItem(text = { Text("Remove word goal") }, leadingIcon = { Icon(Icons.Rounded.Close, null) }, onClick = { menuOpen = false; s.setWritingWordGoal(project.id, 0) })
@@ -2969,6 +3516,10 @@ fun WritingWorkspace(
                                 Text("${index + 1}", modifier = Modifier.width(28.dp), color = colors.primary, style = MaterialTheme.typography.titleMedium)
                                 Column(Modifier.weight(1f)) {
                                     Text(chapterTitle, style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Serif), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val synopsis = remember(chapterId, project.updated) { s.loadWritingChapterNotes(chapterId).replace(Regex("\\s+"), " ").trim() }
+                                    if (synopsis.isNotBlank()) {
+                                        Text("Note: $synopsis", style = MaterialTheme.typography.labelSmall, color = colors.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                     val preview = s.writingChapterPreview(chapterId)
                                     Text(preview.ifBlank { "Tap to write" }, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
@@ -3033,6 +3584,9 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
     var readingMode by remember(chapter.id) { mutableStateOf(false) }
     var findReplaceOpen by remember(chapter.id) { mutableStateOf(false) }
     var historyOpen by remember(chapter.id) { mutableStateOf(false) }
+    var notesOpen by remember(chapter.id) { mutableStateOf(false) }
+    var chapterNotes by remember(chapter.id) { mutableStateOf(s.loadWritingChapterNotes(chapter.id)) }
+    var notesDraft by remember(chapter.id) { mutableStateOf(chapterNotes) }
     var insertMenuOpen by remember(chapter.id) { mutableStateOf(false) }
     var headingMenuOpen by remember(chapter.id) { mutableStateOf(false) }
     var fontMenuOpen by remember(chapter.id) { mutableStateOf(false) }
@@ -3054,9 +3608,30 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
     val latestTitle by rememberUpdatedState(title)
     val latestBody by rememberUpdatedState(body)
     val colors = MaterialTheme.colorScheme
-    val markerColor = colors.onSurfaceVariant.copy(alpha = 0.42f)
     val quoteColor = colors.onSurfaceVariant
-    val richTransformation = remember(markerColor, quoteColor) { RichTextVisualTransformation(markerColor, quoteColor) }
+    val richTransformation = remember(quoteColor) { RichTextVisualTransformation(quoteColor) }
+    val activeStyleFlags = remember(body, bodyValue.selection) {
+        val cursor = bodyValue.selection.min.coerceIn(0, body.length)
+        val lineStart = body.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)).let { if (cursor == 0 || it < 0) 0 else it + 1 }
+        val lineEnd = body.indexOf('\n', cursor).let { if (it < 0) body.length else it }
+        val line = body.substring(lineStart, lineEnd)
+        val blockType = parseRichBlockLine(line).type
+        val relCursor = (cursor - lineStart).coerceIn(0, line.length)
+        val markers = mutableSetOf<String>()
+        fun scanActive(start: Int, end: Int) {
+            if (start >= end) return
+            findRichMarkerSpans(line.substring(start, end)).forEach { span ->
+                val os = start + span.openStart
+                val ce = start + span.closeEnd
+                if (relCursor in os..ce) markers += span.marker
+                scanActive(start + span.openEnd, start + span.closeStart)
+            }
+        }
+        scanActive(0, line.length)
+        blockType to markers
+    }
+    val activeBlockType = activeStyleFlags.first
+    val activeMarkers = activeStyleFlags.second
     val context = LocalContext.current
     val previewChapters = remember(projectChapters, chapter.id, title, body) {
         projectChapters.map { if (it.id == chapter.id) it.copy(title = title, body = body) else it }
@@ -3231,6 +3806,9 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
                 if (!focusMode) Text(onProjectTitle, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(if (readingMode) "Reading mode" else if (focusMode) "Focus mode · $saveState" else saveState, style = MaterialTheme.typography.labelSmall, color = if (saveState == "Save failed") colors.error else colors.primary)
             }
+            if (!readingMode) IconButton(onClick = { notesDraft = chapterNotes; notesOpen = true }) {
+                Icon(Icons.AutoMirrored.Rounded.StickyNote2, "Chapter notes", tint = if (chapterNotes.isNotBlank()) colors.primary else colors.onSurfaceVariant)
+            }
             if (!readingMode) TextButton(onClick = { focusMode = !focusMode }) { Icon(if (focusMode) Icons.Rounded.Visibility else Icons.Rounded.CenterFocusStrong, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text(if (focusMode) "Exit focus" else "Focus") }
             TextButton(onClick = { readingMode = !readingMode }) { Icon(if (readingMode) Icons.Rounded.Edit else Icons.Rounded.MenuBook, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text(if (readingMode) "Edit" else "Read") }
         }
@@ -3319,20 +3897,59 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
                     redoStack = redoStack.dropLast(1)
                 }
             }, enabled = redoStack.isNotEmpty()) { Icon(Icons.Rounded.Redo, "Redo") }
-            IconButton(onClick = { wrapSelectionWithMarker("**") }) { Icon(Icons.Rounded.FormatBold, "Bold") }
-            IconButton(onClick = { wrapSelectionWithMarker("*") }) { Icon(Icons.Rounded.FormatItalic, "Italic") }
-            IconButton(onClick = { wrapSelectionWithMarker("__") }) { Icon(Icons.Rounded.FormatUnderlined, "Underline") }
-            IconButton(onClick = { wrapSelectionWithMarker("~~") }) { Icon(Icons.Rounded.FormatStrikethrough, "Strikethrough") }
+            val activeBg = colors.primaryContainer
+            val activeTint = colors.onPrimaryContainer
+            val inactiveTint = colors.onSurfaceVariant
+            FilledIconButton(
+                onClick = { wrapSelectionWithMarker("**") },
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = if ("**" in activeMarkers) activeBg else Color.Transparent,
+                    contentColor = if ("**" in activeMarkers) activeTint else inactiveTint
+                )
+            ) { Icon(Icons.Rounded.FormatBold, "Bold") }
+            FilledIconButton(
+                onClick = { wrapSelectionWithMarker("*") },
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = if ("*" in activeMarkers) activeBg else Color.Transparent,
+                    contentColor = if ("*" in activeMarkers) activeTint else inactiveTint
+                )
+            ) { Icon(Icons.Rounded.FormatItalic, "Italic") }
+            FilledIconButton(
+                onClick = { wrapSelectionWithMarker("__") },
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = if ("__" in activeMarkers) activeBg else Color.Transparent,
+                    contentColor = if ("__" in activeMarkers) activeTint else inactiveTint
+                )
+            ) { Icon(Icons.Rounded.FormatUnderlined, "Underline") }
+            FilledIconButton(
+                onClick = { wrapSelectionWithMarker("~~") },
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = if ("~~" in activeMarkers) activeBg else Color.Transparent,
+                    contentColor = if ("~~" in activeMarkers) activeTint else inactiveTint
+                )
+            ) { Icon(Icons.Rounded.FormatStrikethrough, "Strikethrough") }
             Box {
-                IconButton(onClick = { headingMenuOpen = true }) { Icon(Icons.Rounded.Title, "Heading style") }
+                FilledIconButton(
+                    onClick = { headingMenuOpen = true },
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = if (activeBlockType in listOf("h1", "h2", "h3")) activeBg else Color.Transparent,
+                        contentColor = if (activeBlockType in listOf("h1", "h2", "h3")) activeTint else inactiveTint
+                    )
+                ) { Icon(Icons.Rounded.Title, "Heading style") }
                 DropdownMenu(expanded = headingMenuOpen, onDismissRequest = { headingMenuOpen = false }) {
-                    DropdownMenuItem(text = { Text("Normal text") }, onClick = { headingMenuOpen = false; applyBlockPrefix("", toggleIfSame = false) })
-                    DropdownMenuItem(text = { Text("Heading 1", fontWeight = FontWeight.Bold, fontSize = 20.sp) }, onClick = { headingMenuOpen = false; applyBlockPrefix("# ") })
-                    DropdownMenuItem(text = { Text("Heading 2", fontWeight = FontWeight.Bold, fontSize = 17.sp) }, onClick = { headingMenuOpen = false; applyBlockPrefix("## ") })
-                    DropdownMenuItem(text = { Text("Heading 3", fontWeight = FontWeight.Bold, fontSize = 15.sp) }, onClick = { headingMenuOpen = false; applyBlockPrefix("### ") })
+                    DropdownMenuItem(text = { Text("Normal text", fontWeight = if (activeBlockType == "body") FontWeight.SemiBold else FontWeight.Normal) }, onClick = { headingMenuOpen = false; applyBlockPrefix("", toggleIfSame = false) })
+                    DropdownMenuItem(text = { Text("Heading 1", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = if (activeBlockType == "h1") colors.primary else colors.onSurface) }, onClick = { headingMenuOpen = false; applyBlockPrefix("# ") })
+                    DropdownMenuItem(text = { Text("Heading 2", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = if (activeBlockType == "h2") colors.primary else colors.onSurface) }, onClick = { headingMenuOpen = false; applyBlockPrefix("## ") })
+                    DropdownMenuItem(text = { Text("Heading 3", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = if (activeBlockType == "h3") colors.primary else colors.onSurface) }, onClick = { headingMenuOpen = false; applyBlockPrefix("### ") })
                 }
             }
-            IconButton(onClick = { applyBlockPrefix("> ") }) { Icon(Icons.Rounded.FormatQuote, "Blockquote") }
+            FilledIconButton(
+                onClick = { applyBlockPrefix("> ") },
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = if (activeBlockType == "quote") activeBg else Color.Transparent,
+                    contentColor = if (activeBlockType == "quote") activeTint else inactiveTint
+                )
+            ) { Icon(Icons.Rounded.FormatQuote, "Blockquote") }
             Box {
                 IconButton(onClick = { alignMenuOpen = true }) {
                     Icon(
@@ -3440,6 +4057,30 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
         }
     }
 
+    if (notesOpen) AlertDialog(
+        onDismissRequest = { notesOpen = false },
+        title = { Text("Chapter notes & synopsis") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Keep outline notes, scene beats, or a quick summary for this chapter.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                OutlinedTextField(
+                    value = notesDraft,
+                    onValueChange = { notesDraft = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 260.dp),
+                    placeholder = { Text("Write a synopsis, outline, or reminder…") }
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                chapterNotes = notesDraft.trim()
+                s.saveWritingChapterNotes(chapter.id, chapterNotes)
+                notesOpen = false
+                Toast.makeText(context, "Chapter notes saved", Toast.LENGTH_SHORT).show()
+            }) { Text("Save notes") }
+        },
+        dismissButton = { TextButton(onClick = { notesOpen = false }) { Text("Cancel") } }
+    )
     if (findReplaceOpen) AlertDialog(
         onDismissRequest = { findReplaceOpen = false },
         title = { Text("Find and replace") },
@@ -4405,8 +5046,28 @@ fun Line(label: String, end: @Composable () -> Unit) =
 @Composable
 fun Settings(s: Store) {
     var confirmReset by remember { mutableStateOf(false) }
+    var pendingRestoreUri by remember { mutableStateOf<AndroidUri?>(null) }
     val context = LocalContext.current
     val updateScope = rememberCoroutineScope()
+    val backupExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) {
+            updateScope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { s.exportBackupZip(it) }
+                            ?: error("Unable to open backup destination")
+                    }
+                }.onSuccess {
+                    Toast.makeText(context, "Backup saved", Toast.LENGTH_SHORT).show()
+                }.onFailure {
+                    Toast.makeText(context, "Could not create backup", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+    val backupRestoreLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) pendingRestoreUri = uri
+    }
     var updateCheck by remember { mutableIntStateOf(0) }
     var updateStatus by remember { mutableStateOf<AppUpdateStatus>(AppUpdateStatus.Checking) }
     val themes = listOf("Auto", "Light", "Dark")
@@ -4661,6 +5322,22 @@ fun Settings(s: Store) {
             )
             SettingsDivider()
             SettingsItem(
+                icon = Icons.Rounded.Backup,
+                title = "Back up app data",
+                subtitle = "Save settings, stats, notes, and writing projects as a ZIP (PDFs stay on device)",
+                onClick = { backupExportLauncher.launch("Bookshelf-backup.zip") },
+                trailing = { Icon(Icons.Rounded.ChevronRight, null, tint = colors.onSurfaceVariant) }
+            )
+            SettingsDivider()
+            SettingsItem(
+                icon = Icons.Rounded.Restore,
+                title = "Restore from backup",
+                subtitle = "Load settings, notes, and writing projects from a backup ZIP",
+                onClick = { backupRestoreLauncher.launch(arrayOf("application/zip", "application/octet-stream")) },
+                trailing = { Icon(Icons.Rounded.ChevronRight, null, tint = colors.onSurfaceVariant) }
+            )
+            SettingsDivider()
+            SettingsItem(
                 icon = Icons.Rounded.DeleteSweep,
                 title = "Reset data",
                 subtitle = "Remove books, notes, shelves, history, and settings",
@@ -4670,6 +5347,31 @@ fun Settings(s: Store) {
         }
     }
 
+    pendingRestoreUri?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { pendingRestoreUri = null },
+            title = { Text("Restore this backup?") },
+            text = { Text("This replaces your current settings, reading stats, notes, and writing projects with the contents of the backup ZIP.") },
+            confirmButton = {
+                Button(onClick = {
+                    pendingRestoreUri = null
+                    updateScope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                context.contentResolver.openInputStream(uri)?.use { s.restoreBackupZip(it) }
+                                    ?: error("Unable to open backup file")
+                            }
+                        }.onSuccess {
+                            Toast.makeText(context, "Backup restored", Toast.LENGTH_SHORT).show()
+                        }.onFailure {
+                            Toast.makeText(context, "Could not restore backup file", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }) { Text("Restore") }
+            },
+            dismissButton = { TextButton(onClick = { pendingRestoreUri = null }) { Text("Cancel") } }
+        )
+    }
     if (confirmReset) {
         AlertDialog(
             onDismissRequest = { confirmReset = false },
@@ -4997,10 +5699,34 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
         }
     ) {
         // Reader viewport
+        val pinchZoomModifier = Modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val pressedCount = event.changes.count { it.pressed }
+                    if (pressedCount == 0) break
+                    if (pressedCount >= 2) {
+                        val gestureZoom = event.calculateZoom()
+                        if (gestureZoom != 1f && !gestureZoom.isNaN()) {
+                            val updated = (zoom * gestureZoom).coerceIn(1f, 3f)
+                            zoom = updated
+                            if (updated <= 1f) zoomPositionLocked = false
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+            }
+        }
         if (s.verticalReading) {
+            val verticalZoomHScroll = rememberScrollState()
+            LaunchedEffect(zoomPositionLocked, zoom, verticalZoomHScroll.maxValue) {
+                if (zoom > 1f && verticalZoomHScroll.maxValue > 0 && zoomPositionLocked) {
+                    verticalZoomHScroll.scrollTo(verticalZoomHScroll.maxValue / 2)
+                }
+            }
             LazyColumn(
                 state = verticalListState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().then(pinchZoomModifier),
                 contentPadding = PaddingValues(
                     top = if (fullscreen) 12.dp else 112.dp,
                     bottom = if (fullscreen) 24.dp else 120.dp
@@ -5008,14 +5734,14 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(book.pages, key = { it }) { n ->
-                    val px = with(LocalDensity.current) {
-                        (LocalConfiguration.current.screenWidthDp.dp - s.readerMargin.dp * 2).coerceAtLeast(1.dp).roundToPx()
-                    }.coerceIn(1, 2400)
+                    val screenWidth = (LocalConfiguration.current.screenWidthDp.dp - s.readerMargin.dp * 2).coerceAtLeast(1.dp)
+                    val px = with(LocalDensity.current) { (screenWidth * zoom).roundToPx() }.coerceIn(1, 2400)
                     val image by produceState<Bitmap?>(null, n, px) { value = pdf.render(n, px) }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(pageSurface)
+                            .horizontalScroll(verticalZoomHScroll, enabled = zoom > 1f && !zoomPositionLocked)
                             .clickable(enabled = fullscreen) { showFullscreenControls = !showFullscreenControls },
                         contentAlignment = Alignment.TopCenter
                     ) {
@@ -5023,7 +5749,7 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
                             Image(
                                 bitmap.asImageBitmap(),
                                 contentDescription = "Page ${n + 1}",
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = s.readerMargin.dp),
+                                modifier = Modifier.width(screenWidth * zoom).padding(horizontal = s.readerMargin.dp),
                                 colorFilter = filter,
                                 contentScale = ContentScale.FillWidth
                             )
@@ -5049,12 +5775,22 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
         } else {
             HorizontalPager(
                 state = pager,
-                modifier = Modifier.fillMaxSize(),
-                userScrollEnabled = s.swipe && zoom == 1f
+                modifier = Modifier.fillMaxSize().then(pinchZoomModifier),
+                userScrollEnabled = s.swipe && (zoom == 1f || zoomPositionLocked)
             ) { n ->
                 val pageOffset = (pager.currentPage - n) + pager.currentPageOffsetFraction
                 val zoomVerticalScroll = rememberScrollState()
                 val zoomHorizontalScroll = rememberScrollState()
+                LaunchedEffect(zoomPositionLocked, zoom, zoomHorizontalScroll.maxValue, zoomVerticalScroll.maxValue) {
+                    if (zoom > 1f && zoomPositionLocked) {
+                        if (zoomHorizontalScroll.maxValue > 0) {
+                            zoomHorizontalScroll.scrollTo(zoomHorizontalScroll.maxValue / 2)
+                        }
+                        if (zoomVerticalScroll.maxValue > 0) {
+                            zoomVerticalScroll.scrollTo(0)
+                        }
+                    }
+                }
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
@@ -5125,7 +5861,7 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
 
                     // Unified 3-zone tap overlay so center tap ALWAYS toggles controls
                     // in fullscreen and edge taps turn pages cleanly when enabled.
-                    if (zoom == 1f && (fullscreen || s.tapNavigation)) {
+                    if ((zoom == 1f || zoomPositionLocked) && (fullscreen || s.tapNavigation)) {
                         Row(Modifier.fillMaxSize()) {
                             if (s.tapNavigation) {
                                 Box(Modifier.weight(1f).fillMaxHeight().clickable(enabled = n > 0) { goTo(n - 1) })
@@ -5348,7 +6084,12 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
                                     Icon(Icons.Rounded.Add, "Zoom in", modifier = Modifier.size(18.dp))
                                 }
                                 IconButton(
-                                    onClick = { zoomPositionLocked = !zoomPositionLocked },
+                                    onClick = {
+                                        zoomPositionLocked = !zoomPositionLocked
+                                        if (zoomPositionLocked) {
+                                            Toast.makeText(context, "Zoom locked & centered (${(zoom * 100).toInt()}%)", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
                                     enabled = zoom > 1f
                                 ) {
                                     Icon(
