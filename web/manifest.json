@@ -1,0 +1,19 @@
+{
+  "name": "Bookshelf",
+  "short_name": "Bookshelf",
+  "description": "Read PDFs and write book-length manuscripts locally on any device.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f6f2eb",
+  "theme_color": "#2f5d50",
+  "icons": [
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

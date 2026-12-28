@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#2f5d50" />
+  <meta name="description" content="Bookshelf — Read PDFs and write book-length manuscripts locally on any device." />
+  <title>Bookshelf</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icon-512.png" />
+  <link rel="apple-touch-icon" href="./icon-512.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Desktop Sidebar -->
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="brand">
+        <img src="./icon-512.png" alt="Bookshelf logo" class="brand-icon" />
+        <div>
+          <div class="brand-name">Bookshelf</div>
+          <div class="brand-sub">Local · Offline PWA</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="library">
+          <span class="nav-icon">📚</span><span>Library</span>
+        </button>
+        <button class="nav-item" data-tab="write">
+          <span class="nav-icon">✍️</span><span>Write</span>
+        </button>
+        <button class="nav-item" data-tab="profile">
+          <span class="nav-icon">📊</span><span>Profile</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-icon">⚙️</span><span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="install-pwa-btn" class="btn btn-tonal full-width install-trigger hidden" title="Install Bookshelf app">
+          <svg class="install-svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12" />
+            <path d="M7 10l5 5 5-5" />
+            <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+          </svg>
+          <span>Install app</span>
+        </button>
+        <div class="privacy-note">All books & drafts stay on this device.</div>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <!-- LIBRARY VIEW -->
+      <section id="view-library" class="view active">
+        <header class="view-header">
+          <div>
+            <h1>Library</h1>
+            <p class="muted">Import PDFs, track progress, and read offline</p>
+          </div>
+          <div class="header-actions">
+            <button id="install-pwa-chip" class="btn btn-ghost install-trigger install-chip hidden" title="Install Bookshelf as an app" aria-label="Install Bookshelf">
+              <svg class="install-svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12" />
+                <path d="M7 10l5 5 5-5" />
+                <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+              </svg>
+              <span>Install</span>
+            </button>
+            <button id="btn-import-pdf" class="btn btn-primary">+ Import PDF</button>
+            <input id="input-import-pdf" type="file" accept="application/pdf,.pdf" multiple hidden />
+          </div>
+        </header>
+
+        <div class="toolbar-row">
+          <input id="library-search" class="input search-input" type="search" placeholder="Search title, author, or notes…" />
+          <select id="library-status" class="select">
+            <option value="all">All status</option>
+            <option value="unread">Unread</option>
+            <option value="reading">In progress</option>
+            <option value="finished">Finished</option>
+          </select>
+          <select id="library-sort" class="select">
+            <option value="recent">Recently read</option>
+            <option value="title-asc">Title A–Z</option>
+            <option value="title-desc">Title Z–A</option>
+            <option value="added">Date added</option>
+            <option value="progress">Most progress</option>
+          </select>
+        </div>
+
+        <div id="library-shelves" class="chip-row"></div>
+        <div id="library-grid" class="book-grid"></div>
+      </section>
+
+      <!-- PDF READER VIEW -->
+      <section id="view-reader" class="view">
+        <header class="reader-bar">
+          <button id="btn-reader-back" class="btn btn-ghost">← Back</button>
+          <div class="reader-title-wrap">
+            <div id="reader-book-title" class="reader-title">Book</div>
+            <div id="reader-page-info" class="muted small">Page 1 of 1</div>
+          </div>
+          <div class="reader-controls">
+            <select id="reader-tone" class="select compact" title="Page tone">
+              <option value="white">White</option>
+              <option value="sepia">Sepia</option>
+              <option value="dark">Dark</option>
+            </select>
+            <button id="btn-reader-bookmark" class="btn btn-icon" title="Bookmark page">☆</button>
+            <button id="btn-reader-note" class="btn btn-icon" title="Page note">📝</button>
+            <button id="btn-zoom-out" class="btn btn-icon" title="Zoom out">−</button>
+            <span id="reader-zoom-label" class="zoom-label">100%</span>
+            <button id="btn-zoom-in" class="btn btn-icon" title="Zoom in">+</button>
+            <button id="btn-zoom-lock" class="btn btn-icon" title="Lock & center zoom">🔓</button>
+          </div>
+        </header>
+
+        <div id="reader-viewport" class="reader-viewport">
+          <div id="reader-canvas-wrap" class="reader-canvas-wrap">
+            <canvas id="reader-canvas"></canvas>
+            <div id="reader-fallback" class="empty-state hidden"></div>
+          </div>
+        </div>
+
+        <footer class="reader-footer">
+          <button id="btn-prev-page" class="btn btn-tonal">← Prev</button>
+          <input id="reader-page-slider" type="range" min="1" max="1" value="1" class="range-slider" />
+          <input id="reader-page-input" type="number" min="1" max="1" value="1" class="input compact page-jump" />
+          <button id="btn-next-page" class="btn btn-tonal">Next →</button>
+        </footer>
+      </section>
+
+      <!-- WRITE VIEW -->
+      <section id="view-write" class="view">
+        <!-- Project list -->
+        <div id="write-projects-pane">
+          <header class="view-header">
+            <div>
+              <h1>Write</h1>
+              <p class="muted">Your book projects</p>
+            </div>
+            <div class="header-actions">
+              <button id="btn-import-book" class="btn btn-tonal">Import</button>
+              <input id="input-import-book" type="file" accept=".txt,.md,.markdown,.docx,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden />
+              <button id="btn-new-book" class="btn btn-primary">+ New book</button>
+            </div>
+          </header>
+          <div id="write-projects-list" class="project-list"></div>
+        </div>
+
+        <!-- Single book chapters pane -->
+        <div id="write-chapters-pane" class="hidden">
+          <header class="view-header">
+            <div class="row-gap">
+              <button id="btn-back-to-books" class="btn btn-ghost">← Books</button>
+              <div>
+                <h1 id="project-title-heading">Untitled book</h1>
+                <p id="project-meta-text" class="muted">0 chapters</p>
+              </div>
+            </div>
+            <div class="header-actions wrap">
+              <button id="btn-import-chapter" class="btn btn-tonal">Import chapter</button>
+              <input id="input-import-chapter" type="file" accept=".txt,.md,.markdown,.docx,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden />
+              <button id="btn-project-goal" class="btn btn-tonal">Word goal</button>
+              <button id="btn-export-md" class="btn btn-tonal">Export MD</button>
+              <button id="btn-export-print" class="btn btn-tonal">Print / PDF</button>
+              <button id="btn-rename-book" class="btn btn-ghost">Rename</button>
+              <button id="btn-delete-book" class="btn btn-danger-ghost">Delete</button>
+            </div>
+          </header>
+
+          <div id="project-goal-bar" class="goal-card hidden">
+            <div class="row-between small">
+              <span>Manuscript progress</span>
+              <span id="project-goal-label">0 / 0 words</span>
+            </div>
+            <div class="progress-track"><div id="project-goal-fill" class="progress-fill"></div></div>
+          </div>
+
+          <div class="toolbar-row">
+            <button id="btn-add-chapter" class="btn btn-primary">+ Add chapter</button>
+          </div>
+          <div id="chapters-list" class="chapters-list"></div>
+        </div>
+
+        <!-- WYSIWYG Editor pane -->
+        <div id="write-editor-pane" class="hidden editor-shell">
+          <header class="editor-topbar">
+            <button id="btn-back-to-chapters" class="btn btn-ghost">← Chapters</button>
+            <div class="editor-save-wrap">
+              <span id="editor-project-label" class="muted small"></span>
+              <span id="editor-save-state" class="save-badge">Saved locally</span>
+            </div>
+            <div class="header-actions">
+              <button id="btn-chapter-notes" class="btn btn-ghost" title="Chapter notes & synopsis">📝 Notes</button>
+              <button id="btn-editor-history" class="btn btn-ghost" title="Draft checkpoints">🕘 History</button>
+              <button id="btn-editor-focus" class="btn btn-ghost" title="Focus mode">Focus</button>
+              <button id="btn-editor-read" class="btn btn-tonal" title="Reading mode">Read</button>
+            </div>
+          </header>
+
+          <input id="editor-chapter-title" class="chapter-title-input" type="text" placeholder="Chapter title" />
+
+          <div id="editor-toolbar" class="editor-toolbar">
+            <button class="tool-btn" data-cmd="undo" title="Undo">↩</button>
+            <button class="tool-btn" data-cmd="redo" title="Redo">↪</button>
+            <span class="tool-sep"></span>
+            <button class="tool-btn" data-cmd="bold" title="Bold (Ctrl+B)"><b>B</b></button>
+            <button class="tool-btn" data-cmd="italic" title="Italic (Ctrl+I)"><i>I</i></button>
+            <button class="tool-btn" data-cmd="underline" title="Underline (Ctrl+U)"><u>U</u></button>
+            <button class="tool-btn" data-cmd="strikeThrough" title="Strikethrough"><s>S</s></button>
+            <span class="tool-sep"></span>
+            <select id="editor-block-select" class="select compact" title="Heading style">
+              <option value="P">Normal</option>
+              <option value="H1">Heading 1</option>
+              <option value="H2">Heading 2</option>
+              <option value="H3">Heading 3</option>
+              <option value="BLOCKQUOTE">Quote</option>
+            </select>
+            <span class="tool-sep"></span>
+            <button class="tool-btn" data-cmd="justifyLeft" title="Align left">≡</button>
+            <button class="tool-btn" data-cmd="justifyCenter" title="Align center">☰</button>
+            <button class="tool-btn" data-cmd="justifyRight" title="Align right">⇥</button>
+            <button class="tool-btn" data-cmd="justifyFull" title="Justify">▤</button>
+            <span class="tool-sep"></span>
+            <button class="tool-btn" data-cmd="insertUnorderedList" title="Bulleted list">• List</button>
+            <button class="tool-btn" data-cmd="insertOrderedList" title="Numbered list">1. List</button>
+            <button class="tool-btn" id="btn-insert-break" title="Scene break">* * *</button>
+            <button class="tool-btn" id="btn-insert-emdash" title="Em dash">—</button>
+            <button class="tool-btn" id="btn-insert-ellipsis" title="Ellipsis">…</button>
+            <span class="tool-sep"></span>
+            <select id="editor-font-select" class="select compact" title="Font family">
+              <option value="sans">Sans</option>
+              <option value="serif">Serif</option>
+              <option value="mono">Mono</option>
+              <option value="cursive">Cursive</option>
+              <option value="condensed">Condensed</option>
+              <option value="casual">Casual</option>
+            </select>
+            <button class="tool-btn" id="btn-font-dec" title="Decrease font size">A−</button>
+            <button class="tool-btn" id="btn-font-inc" title="Increase font size">A+</button>
+            <button class="tool-btn" id="btn-open-find" title="Find and replace">Find</button>
+          </div>
+
+          <div id="editor-surface" class="editor-surface">
+            <div id="editor-body" class="wysiwyg-editor" contenteditable="true" spellcheck="true" data-placeholder="Start writing your chapter…"></div>
+          </div>
+
+          <div id="editor-reading-view" class="reading-view hidden"></div>
+
+          <footer class="editor-footer">
+            <div id="editor-stats" class="muted small">0 words · 0 characters · 0 min read</div>
+            <div class="row-gap">
+              <button id="btn-prev-chapter" class="btn btn-ghost small-btn">← Prev</button>
+              <select id="editor-chapter-jump" class="select compact"></select>
+              <button id="btn-next-chapter" class="btn btn-ghost small-btn">Next →</button>
+            </div>
+          </footer>
+        </div>
+      </section>
+
+      <!-- PROFILE VIEW -->
+      <section id="view-profile" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Profile</h1>
+            <p class="muted">Your local reading & writing snapshot</p>
+          </div>
+        </header>
+        <div id="profile-stats" class="stats-grid"></div>
+      </section>
+
+      <!-- SETTINGS VIEW -->
+      <section id="view-settings" class="view">
+        <header class="view-header">
+          <div>
+            <h1>Settings</h1>
+            <p class="muted">Shape a reading & writing space that feels like your own</p>
+          </div>
+        </header>
+
+        <div class="settings-card">
+          <h3>Appearance</h3>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Theme</div>
+              <div class="muted small">Choose Auto, Light, or Dark mode</div>
+            </div>
+            <select id="setting-theme" class="select">
+              <option value="auto">Auto</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Default page tone</div>
+              <div class="muted small">Background tint for the PDF reader</div>
+            </div>
+            <select id="setting-tone" class="select">
+              <option value="white">White</option>
+              <option value="sepia">Sepia</option>
+              <option value="dark">Dark</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <h3>Data & Backup</h3>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Back up data</div>
+              <div class="muted small">Download settings, writing projects, notes & checkpoints as JSON</div>
+            </div>
+            <button id="btn-backup-export" class="btn btn-tonal">Back up</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Restore backup</div>
+              <div class="muted small">Load a previously exported Bookshelf backup JSON</div>
+            </div>
+            <button id="btn-backup-import" class="btn btn-tonal">Restore</button>
+            <input id="input-backup-import" type="file" accept="application/json,.json" hidden />
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Reset all data</div>
+              <div class="muted small">Permanently clear local library, drafts, and settings</div>
+            </div>
+            <button id="btn-reset-all" class="btn btn-danger-ghost">Reset</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Mobile Bottom Nav -->
+    <nav class="bottom-nav" aria-label="Mobile navigation">
+      <button class="nav-item active" data-tab="library"><span>📚</span><small>Library</small></button>
+      <button class="nav-item" data-tab="write"><span>✍️</span><small>Write</small></button>
+      <button class="nav-item" data-tab="profile"><span>📊</span><small>Profile</small></button>
+      <button class="nav-item" data-tab="settings"><span>⚙️</span><small>Settings</small></button>
+    </nav>
+  </div>
+
+  <!-- Reusable Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Modal</h3>
+        <button id="modal-close" class="btn btn-icon">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
+  <script src="./app.js" defer></script>
+</body>
+</html>

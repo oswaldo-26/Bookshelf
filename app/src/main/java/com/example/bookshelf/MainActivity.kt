@@ -325,6 +325,7 @@ private fun findRichMarkerSpans(text: String): List<RichMarkerSpan> {
     while (i < n) {
         val ch = text[i]
         val marker = when {
+            ch == '*' && i + 2 < n && text[i + 1] == '*' && text[i + 2] == '*' -> "***"
             ch == '*' && i + 1 < n && text[i + 1] == '*' -> "**"
             ch == '_' && i + 1 < n && text[i + 1] == '_' -> "__"
             ch == '~' && i + 1 < n && text[i + 1] == '~' -> "~~"
@@ -445,26 +446,41 @@ private fun buildRichEditorAnnotatedString(text: String, markerColor: Color, quo
 
 private fun buildRichHiddenTransformedText(text: String, quoteColor: Color): TransformedText {
     if (text.isEmpty()) return TransformedText(AnnotatedString(""), OffsetMapping.Identity)
-    val hidden = BooleanArray(text.length)
-    val styles = mutableListOf<Triple<Int, Int, SpanStyle>>()
+    val n = text.length
+    val hidden = BooleanArray(n)
+    val styleMask = IntArray(n)
+    val bitBold = 1
+    val bitItalic = 2
+    val bitUnderline = 4
+    val bitStrike = 8
+    val bitH1 = 16
+    val bitH2 = 32
+    val bitH3 = 64
+    val bitQuote = 128
+
+    fun applyBit(start: Int, end: Int, bit: Int) {
+        for (k in start.coerceAtLeast(0) until end.coerceAtMost(n)) {
+            styleMask[k] = styleMask[k] or bit
+        }
+    }
 
     var lineStart = 0
-    while (lineStart <= text.length) {
+    while (lineStart <= n) {
         val nextNewline = text.indexOf('\n', lineStart)
-        val lineEnd = if (nextNewline >= 0) nextNewline else text.length
+        val lineEnd = if (nextNewline >= 0) nextNewline else n
         val line = text.substring(lineStart, lineEnd)
         val block = parseRichBlockLine(line)
         if (block.prefixLength > 0) {
-            for (k in lineStart until (lineStart + block.prefixLength).coerceAtMost(text.length)) {
+            for (k in lineStart until (lineStart + block.prefixLength).coerceAtMost(n)) {
                 hidden[k] = true
             }
         }
         val contentStart = lineStart + block.prefixLength
         when (block.type) {
-            "h1" -> styles += Triple(contentStart, lineEnd, SpanStyle(fontSize = 1.45.em, fontWeight = FontWeight.Bold))
-            "h2" -> styles += Triple(contentStart, lineEnd, SpanStyle(fontSize = 1.28.em, fontWeight = FontWeight.Bold))
-            "h3" -> styles += Triple(contentStart, lineEnd, SpanStyle(fontSize = 1.14.em, fontWeight = FontWeight.Bold))
-            "quote" -> styles += Triple(contentStart, lineEnd, SpanStyle(color = quoteColor, fontStyle = FontStyle.Italic))
+            "h1" -> applyBit(contentStart, lineEnd, bitH1 or bitBold)
+            "h2" -> applyBit(contentStart, lineEnd, bitH2 or bitBold)
+            "h3" -> applyBit(contentStart, lineEnd, bitH3 or bitBold)
+            "quote" -> applyBit(contentStart, lineEnd, bitQuote or bitItalic)
         }
         if (nextNewline < 0) break
         lineStart = nextNewline + 1
@@ -480,45 +496,73 @@ private fun buildRichHiddenTransformedText(text: String, quoteColor: Color): Tra
             val ce = rangeStart + span.closeEnd
             for (k in os until oe) hidden[k] = true
             for (k in cs until ce) hidden[k] = true
-            when (span.marker) {
-                "**" -> styles += Triple(oe, cs, SpanStyle(fontWeight = FontWeight.Bold))
-                "*" -> styles += Triple(oe, cs, SpanStyle(fontStyle = FontStyle.Italic))
-                "__" -> styles += Triple(oe, cs, SpanStyle(textDecoration = TextDecoration.Underline))
-                "~~" -> styles += Triple(oe, cs, SpanStyle(textDecoration = TextDecoration.LineThrough))
+            val bit = when (span.marker) {
+                "***" -> bitBold or bitItalic
+                "**" -> bitBold
+                "*" -> bitItalic
+                "__" -> bitUnderline
+                "~~" -> bitStrike
+                else -> 0
             }
+            if (bit != 0) applyBit(oe, cs, bit)
             collectInline(oe, cs)
         }
     }
-    collectInline(0, text.length)
+    collectInline(0, n)
 
-    val origToTrans = IntArray(text.length + 1)
-    val visibleText = StringBuilder(text.length)
-    val transToOrigList = IntArray(text.length + 1)
+    val origToTrans = IntArray(n + 1)
+    val visibleText = StringBuilder(n)
+    val visibleMask = IntArray(n)
+    val transToOrigList = IntArray(n + 1)
     var t = 0
-    for (o in 0 until text.length) {
+    for (o in 0 until n) {
         origToTrans[o] = t
         if (!hidden[o]) {
             visibleText.append(text[o])
+            visibleMask[t] = styleMask[o]
             transToOrigList[t] = o
             t++
         }
     }
-    origToTrans[text.length] = t
-    transToOrigList[t] = text.length
+    origToTrans[n] = t
+    transToOrigList[t] = n
 
+    val transLength = t
     val annotated = buildAnnotatedString {
         append(visibleText.toString())
-        styles.forEach { (start, end, style) ->
-            val ms = origToTrans[start.coerceIn(0, text.length)]
-            val me = origToTrans[end.coerceIn(0, text.length)]
-            if (ms < me) addStyle(style, ms, me)
+        var runStart = 0
+        while (runStart < transLength) {
+            val mask = visibleMask[runStart]
+            var runEnd = runStart + 1
+            while (runEnd < transLength && visibleMask[runEnd] == mask) runEnd++
+            if (mask != 0) {
+                val underline = (mask and bitUnderline) != 0
+                val strike = (mask and bitStrike) != 0
+                val fontSize = when {
+                    (mask and bitH1) != 0 -> 1.45.em
+                    (mask and bitH2) != 0 -> 1.28.em
+                    (mask and bitH3) != 0 -> 1.14.em
+                    else -> androidx.compose.ui.unit.TextUnit.Unspecified
+                }
+                addStyle(
+                    SpanStyle(
+                        fontWeight = if ((mask and bitBold) != 0) FontWeight.Bold else null,
+                        fontStyle = if ((mask and bitItalic) != 0) FontStyle.Italic else null,
+                        textDecoration = textDecorationFor(underline, strike),
+                        fontSize = fontSize,
+                        color = if ((mask and bitQuote) != 0) quoteColor else Color.Unspecified
+                    ),
+                    runStart,
+                    runEnd
+                )
+            }
+            runStart = runEnd
         }
     }
 
-    val transLength = t
     val mapping = object : OffsetMapping {
         override fun originalToTransformed(offset: Int): Int =
-            origToTrans[offset.coerceIn(0, text.length)]
+            origToTrans[offset.coerceIn(0, n)]
 
         override fun transformedToOriginal(offset: Int): Int =
             transToOrigList[offset.coerceIn(0, transLength)]
@@ -544,8 +588,8 @@ private fun parseRichTextRuns(text: String): List<StyledTextRun> {
             runs += StyledTextRun(text.substring(cursor, span.openStart))
         }
         val inner = text.substring(span.openEnd, span.closeStart)
-        val bold = span.marker == "**"
-        val italic = span.marker == "*"
+        val bold = span.marker == "**" || span.marker == "***"
+        val italic = span.marker == "*" || span.marker == "***"
         val underline = span.marker == "__"
         val strike = span.marker == "~~"
         val nested = findRichMarkerSpans(inner)
@@ -800,8 +844,22 @@ private suspend fun readImportedWritingDocument(context: Context, uri: Uri): Imp
 private fun writingFontFamily(index: Int): FontFamily = when (index) {
     1 -> FontFamily.Serif
     2 -> FontFamily.Monospace
+    3 -> FontFamily.Cursive
+    4 -> FontFamily(android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.NORMAL))
+    5 -> FontFamily(android.graphics.Typeface.create("casual", android.graphics.Typeface.NORMAL))
     else -> FontFamily.SansSerif
 }
+
+private fun writingFontLabel(index: Int): String = when (index) {
+    1 -> "Serif"
+    2 -> "Mono"
+    3 -> "Cursive"
+    4 -> "Condensed"
+    5 -> "Casual"
+    else -> "Sans"
+}
+
+private val writingFontCount = 6
 
 private fun writingTextAlign(index: Int): TextAlign = when (index) {
     1 -> TextAlign.Center
@@ -1442,7 +1500,14 @@ class Store(private val c: Context) {
             }
             if (isHeading) y += gap * 0.6f
             val leftMargin = if (isQuote) margin + 16f else margin
-            val baseFamily = if (isHeading) "serif" else when (writingFont) { 1 -> "serif"; 2 -> "monospace"; else -> "sans-serif" }
+            val baseFamily = if (isHeading) "serif" else when (writingFont) {
+                1 -> "serif"
+                2 -> "monospace"
+                3 -> "cursive"
+                4 -> "sans-serif-condensed"
+                5 -> "casual"
+                else -> "sans-serif"
+            }
             fun paintFor(run: StyledTextRun): AndroidPaint {
                 val bold = run.bold || isHeading
                 val italic = run.italic || isQuote
@@ -3623,7 +3688,10 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
             findRichMarkerSpans(line.substring(start, end)).forEach { span ->
                 val os = start + span.openStart
                 val ce = start + span.closeEnd
-                if (relCursor in os..ce) markers += span.marker
+                if (relCursor in os..ce) {
+                    if (span.marker == "***") { markers += "**"; markers += "*" }
+                    else markers += span.marker
+                }
                 scanActive(start + span.openEnd, start + span.closeStart)
             }
         }
@@ -3765,10 +3833,31 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
                 val updated = body.replaceRange(start, end, unwrapped)
                 TextFieldValue(updated, TextRange(start, start + unwrapped.length))
             }
+            selected.contains('\n') -> {
+                val transformed = selected.split('\n').joinToString("\n") { line ->
+                    val leading = line.takeWhile { it.isWhitespace() }
+                    val trailing = line.takeLastWhile { it.isWhitespace() }
+                    val core = line.trim()
+                    if (core.isEmpty()) line
+                    else if (core.length >= marker.length * 2 && core.startsWith(marker) && core.endsWith(marker)) {
+                        "$leading${core.substring(marker.length, core.length - marker.length)}$trailing"
+                    } else "$leading$marker$core$marker$trailing"
+                }
+                val updated = body.replaceRange(start, end, transformed)
+                TextFieldValue(updated, TextRange(start, start + transformed.length))
+            }
             else -> {
-                val wrapped = "$marker$selected$marker"
-                val updated = body.replaceRange(start, end, wrapped)
-                TextFieldValue(updated, TextRange(start + marker.length, end + marker.length))
+                val leading = selected.takeWhile { it.isWhitespace() }
+                val trailing = selected.takeLastWhile { it.isWhitespace() }
+                val core = selected.trim()
+                if (core.isEmpty()) {
+                    val updated = body.replaceRange(start, end, "$marker$selected$marker")
+                    TextFieldValue(updated, TextRange(start + marker.length, end + marker.length))
+                } else {
+                    val wrapped = "$leading$marker$core$marker$trailing"
+                    val updated = body.replaceRange(start, end, wrapped)
+                    TextFieldValue(updated, TextRange(start + leading.length + marker.length, start + leading.length + marker.length + core.length))
+                }
             }
         }
         editorFocus.requestFocus()
@@ -3972,6 +4061,7 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
                         DropdownMenuItem(
                             text = { Text(label, fontWeight = if (s.writingAlign == index) FontWeight.SemiBold else FontWeight.Normal) },
                             leadingIcon = { Icon(icon, null) },
+                            trailingIcon = if (s.writingAlign == index) ({ Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp)) }) else null,
                             onClick = { alignMenuOpen = false; s.writingAlign = index; s.save() }
                         )
                     }
@@ -3979,12 +4069,13 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
             }
             Box {
                 TextButton(onClick = { fontMenuOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Text(when (s.writingFont) { 1 -> "Serif"; 2 -> "Mono"; else -> "Sans" }, style = MaterialTheme.typography.labelMedium)
+                    Text(writingFontLabel(s.writingFont), style = MaterialTheme.typography.labelMedium, fontFamily = activeFontFamily)
                 }
                 DropdownMenu(expanded = fontMenuOpen, onDismissRequest = { fontMenuOpen = false }) {
-                    listOf("Sans", "Serif", "Mono").forEachIndexed { index, label ->
+                    (0 until writingFontCount).forEach { index ->
                         DropdownMenuItem(
-                            text = { Text(label, fontFamily = writingFontFamily(index), fontWeight = if (s.writingFont == index) FontWeight.SemiBold else FontWeight.Normal) },
+                            text = { Text(writingFontLabel(index), fontFamily = writingFontFamily(index), fontWeight = if (s.writingFont == index) FontWeight.SemiBold else FontWeight.Normal) },
+                            trailingIcon = if (s.writingFont == index) ({ Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp)) }) else null,
                             onClick = { fontMenuOpen = false; s.writingFont = index; s.save() }
                         )
                     }
