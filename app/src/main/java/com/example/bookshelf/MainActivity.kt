@@ -6206,6 +6206,8 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
                 scope = scope,
                 text = text,
                 onState = { st -> playbackState = st },
+                onProgress = { status -> readAloudStatusNote = "Page ${pageIndex + 1} · $status" },
+                onError = { err -> readAloudStatusNote = err },
                 onFinished = {
                     val nextPage = pageIndex + 1
                     if (nextPage < book.pages) {
@@ -6506,7 +6508,7 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
                                 ) { Icon(Icons.Rounded.Stop, "Stop") }
                                 Text(
                                     when (playbackState) {
-                                        ReadAloudPlaybackState.Preparing -> "Generating speech…"
+                                        ReadAloudPlaybackState.Preparing -> readAloudStatusNote.ifBlank { "Generating speech…" }
                                         ReadAloudPlaybackState.Paused -> "Paused · Page ${currentPage + 1}"
                                         ReadAloudPlaybackState.Playing -> readAloudStatusNote.ifBlank { "Reading page ${currentPage + 1}" }
                                         ReadAloudPlaybackState.Stopped -> readAloudStatusNote.ifBlank { "Ready · offline voice" }

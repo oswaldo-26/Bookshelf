@@ -252,48 +252,62 @@ class NeuralTtsPlayer(private val context: Context) {
         scope.launch(Dispatchers.IO) { ensureEngine() }
     }
 
-    private fun ensureEngine(): OfflineTts? {
-        tts?.let { return it }
-        if (!VoicePackManager.isInstalled(context)) return null
-        val vitsConfig = OfflineTtsVitsModelConfig(
-            model = VoicePackManager.modelFile(context).absolutePath,
-            tokens = VoicePackManager.tokensFile(context).absolutePath,
-            dataDir = VoicePackManager.dataDir(context).absolutePath,
-            noiseScale = 0.667f,
-            noiseScaleW = 0.8f,
-            lengthScale = 1.0f
-        )
-        val modelConfig = OfflineTtsModelConfig(
-            vits = vitsConfig,
-            numThreads = 2,
-            debug = false,
-            provider = "cpu"
-        )
-        val config = OfflineTtsConfig(model = modelConfig)
-        return runCatching { OfflineTts(config = config) }.getOrNull()?.also { tts = it }
+    @Synchronized
+    private fun ensureEngine(): Pair<OfflineTts?, String?> {
+        tts?.let { return it to null }
+        if (!VoicePackManager.isInstalled(context)) return null to "Voice pack not installed"
+        return try {
+            val vitsConfig = OfflineTtsVitsModelConfig(
+                model = VoicePackManager.modelFile(context).absolutePath,
+                tokens = VoicePackManager.tokensFile(context).absolutePath,
+                dataDir = VoicePackManager.dataDir(context).absolutePath,
+                noiseScale = 0.667f,
+                noiseScaleW = 0.8f,
+                lengthScale = 1.0f
+            )
+            val modelConfig = OfflineTtsModelConfig(
+                vits = vitsConfig,
+                numThreads = 2,
+                debug = false,
+                provider = "cpu"
+            )
+            val config = OfflineTtsConfig(model = modelConfig)
+            val engine = OfflineTts(assetManager = null, config = config)
+            tts = engine
+            engine to null
+        } catch (t: Throwable) {
+            null to (t.message?.take(120) ?: t::class.java.simpleName)
+        }
     }
 
     fun playText(
         scope: CoroutineScope,
         text: String,
         onState: (ReadAloudPlaybackState) -> Unit,
+        onProgress: (String) -> Unit,
+        onError: (String) -> Unit,
         onFinished: () -> Unit
     ) {
         stop()
         val sentences = splitIntoSentences(text)
         if (sentences.isEmpty()) {
+            onError("No speakable text found on this page")
             onState(ReadAloudPlaybackState.Stopped)
             return
         }
         stopped.set(false)
         paused.set(false)
         onState(ReadAloudPlaybackState.Preparing)
+        onProgress("Loading neural voice…")
 
         playJob = scope.launch(Dispatchers.IO) {
             try {
-                val engine = ensureEngine()
+                val (engine, initError) = ensureEngine()
                 if (engine == null) {
-                    onState(ReadAloudPlaybackState.Stopped)
+                    withContext(Dispatchers.Main) {
+                        onError("Voice engine error: ${initError ?: "unknown"}")
+                        onState(ReadAloudPlaybackState.Stopped)
+                    }
                     return@launch
                 }
                 val sampleRate = engine.sampleRate().takeIf { it > 0 } ?: 22050
@@ -323,17 +337,27 @@ class NeuralTtsPlayer(private val context: Context) {
 
                 audioTrackRef.set(track)
                 track.play()
-                onState(ReadAloudPlaybackState.Playing)
+                var spokeAnyAudio = false
 
-                for (sentence in sentences) {
+                for ((index, sentence) in sentences.withIndex()) {
                     if (stopped.get()) break
                     while (paused.get() && !stopped.get()) {
                         Thread.sleep(80)
                     }
                     if (stopped.get()) break
 
+                    withContext(Dispatchers.Main) {
+                        onProgress("Part ${index + 1}/${sentences.size}")
+                    }
                     val audio = engine.generate(text = sentence, sid = 0, speed = speed)
                     val samples = audio.samples
+                    if (samples.isEmpty()) continue
+                    if (!spokeAnyAudio) {
+                        spokeAnyAudio = true
+                        withContext(Dispatchers.Main) {
+                            onState(ReadAloudPlaybackState.Playing)
+                        }
+                    }
                     val pcm = ShortArray(samples.size) { i ->
                         (samples[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
                     }
@@ -350,13 +374,22 @@ class NeuralTtsPlayer(private val context: Context) {
                     }
                 }
                 if (!stopped.get()) {
-                    onState(ReadAloudPlaybackState.Stopped)
-                    onFinished()
+                    withContext(Dispatchers.Main) {
+                        onState(ReadAloudPlaybackState.Stopped)
+                        if (spokeAnyAudio) {
+                            onFinished()
+                        } else {
+                            onError("Generated empty audio for this page")
+                        }
+                    }
                 }
             } catch (_: CancellationException) {
                 // ignored
-            } catch (_: Exception) {
-                onState(ReadAloudPlaybackState.Stopped)
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    onError("Playback error: ${t.message?.take(120) ?: t::class.java.simpleName}")
+                    onState(ReadAloudPlaybackState.Stopped)
+                }
             } finally {
                 releaseTrack()
             }
