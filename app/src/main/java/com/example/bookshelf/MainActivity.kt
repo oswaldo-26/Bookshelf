@@ -2154,6 +2154,12 @@ class MainActivity : ComponentActivity() {
 fun App(s: Store) {
     var tab by remember { mutableIntStateOf(0) }
     var writingEditorOpen by remember { mutableStateOf(false) }
+    var bannerUpdateStatus by remember { mutableStateOf<AppUpdateStatus>(AppUpdateStatus.Checking) }
+    var updateBannerDismissed by remember { mutableStateOf(false) }
+    val appContext = LocalContext.current
+    LaunchedEffect(Unit) {
+        bannerUpdateStatus = checkForAppUpdate(appContext)
+    }
     val libraryListState = rememberLazyListState()
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
@@ -2321,6 +2327,34 @@ fun App(s: Store) {
                     }
                 }
                 LaunchedEffect(Unit) { focus.requestFocus() }
+            }
+
+            val availableBanner = bannerUpdateStatus as? AppUpdateStatus.Available
+            if (availableBanner != null && !updateBannerDismissed && !writingEditorOpen && tab != 3) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Update available", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text("Bookshelf v${availableBanner.update.version} is ready", style = MaterialTheme.typography.bodySmall)
+                        }
+                        TextButton(onClick = { tab = 3 }) {
+                            Text("Update", fontWeight = FontWeight.SemiBold)
+                        }
+                        IconButton(onClick = { updateBannerDismissed = true }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Close, "Dismiss update banner", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
             }
 
             AnimatedContent(
@@ -5721,6 +5755,49 @@ fun Settings(s: Store) {
             )
         }
 
+        SectionHeader("Read Aloud", "Offline neural voice (Piper)")
+        var settingsVoiceState by remember { mutableStateOf(VoicePackManager.currentState(context)) }
+        SettingsGroup {
+            when (val vp = settingsVoiceState) {
+                is VoicePackState.Installed -> SettingsItem(
+                    icon = Icons.Rounded.RecordVoiceOver,
+                    title = "English neural voice installed",
+                    subtitle = "${vp.sizeMb} MB · works completely offline",
+                    onClick = {
+                        VoicePackManager.deleteVoicePack(context)
+                        settingsVoiceState = VoicePackManager.currentState(context)
+                        Toast.makeText(context, "Voice pack removed", Toast.LENGTH_SHORT).show()
+                    },
+                    trailing = { Text("Delete", style = MaterialTheme.typography.labelMedium, color = colors.error) }
+                )
+                is VoicePackState.Downloading -> SettingsItem(
+                    icon = Icons.Rounded.Download,
+                    title = "Downloading voice pack…",
+                    subtitle = "${vp.progress}% complete",
+                    onClick = {},
+                    trailing = { CircularProgressIndicator(progress = { vp.progress / 100f }, modifier = Modifier.size(20.dp), strokeWidth = 2.dp) }
+                )
+                is VoicePackState.Extracting -> SettingsItem(
+                    icon = Icons.Rounded.Download,
+                    title = "Installing voice pack…",
+                    subtitle = "Unpacking neural voice files",
+                    onClick = {},
+                    trailing = { CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp) }
+                )
+                else -> SettingsItem(
+                    icon = Icons.Rounded.RecordVoiceOver,
+                    title = "Download neural voice pack",
+                    subtitle = (vp as? VoicePackState.Failed)?.message ?: "~63 MB · natural offline speech via Piper",
+                    onClick = {
+                        updateScope.launch {
+                            VoicePackManager.downloadAndInstall(context) { st -> settingsVoiceState = st }
+                        }
+                    },
+                    trailing = { Icon(Icons.Rounded.Download, null, tint = colors.primary) }
+                )
+            }
+        }
+
         SectionHeader("Library", "Sorting and data management")
         SettingsGroup {
             SettingsSwitchItem(
@@ -5988,6 +6065,15 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
     var showFullscreenControls by remember { mutableStateOf(true) }
     val context = LocalContext.current
     val activity = context as? Activity
+    val ttsPlayer = remember(book.id) { NeuralTtsPlayer(context.applicationContext) }
+    var readAloudOpen by remember(book.id) { mutableStateOf(false) }
+    var voicePackState by remember { mutableStateOf(VoicePackManager.currentState(context)) }
+    var playbackState by remember(book.id) { mutableStateOf(ReadAloudPlaybackState.Stopped) }
+    var readSpeed by remember(book.id) { mutableFloatStateOf(1.0f) }
+    var readAloudStatusNote by remember(book.id) { mutableStateOf("") }
+    DisposableEffect(book.id) {
+        onDispose { ttsPlayer.release() }
+    }
     var jumpValue by remember { mutableStateOf((currentPage + 1).toString()) }
     var previousPage by remember { mutableIntStateOf(currentPage) }
     var pageNote by remember(book.id) { mutableStateOf(s.notes["${book.id}:page:$currentPage"] ?: "") }
@@ -6092,6 +6178,41 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
         scope.launch {
             if (s.verticalReading) verticalListState.animateScrollToItem(safe)
             else pager.animateScrollToPage(safe)
+        }
+    }
+    fun startReadAloud(pageIndex: Int) {
+        if (!VoicePackManager.isInstalled(context)) {
+            voicePackState = VoicePackManager.currentState(context)
+            readAloudOpen = true
+            return
+        }
+        readAloudOpen = true
+        ttsPlayer.speed = readSpeed
+        scope.launch {
+            readAloudStatusNote = "Extracting page text…"
+            val text = extractPdfPageText(s.file(book.id), pageIndex)
+            if (text.isBlank()) {
+                readAloudStatusNote = "No readable text found on this page"
+                playbackState = ReadAloudPlaybackState.Stopped
+                return@launch
+            }
+            readAloudStatusNote = "Reading page ${pageIndex + 1}"
+            ttsPlayer.playText(
+                scope = scope,
+                text = text,
+                onState = { st -> playbackState = st },
+                onFinished = {
+                    val nextPage = pageIndex + 1
+                    if (nextPage < book.pages) {
+                        scope.launch {
+                            goTo(nextPage)
+                            startReadAloud(nextPage)
+                        }
+                    } else {
+                        readAloudStatusNote = "Finished book"
+                    }
+                }
+            )
         }
     }
     val colors = MaterialTheme.colorScheme
@@ -6305,6 +6426,110 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
 
         // Animated Top Toolbar
         AnimatedVisibility(
+            visible = readAloudOpen,
+            enter = fadeIn() + slideInVertically { -it / 2 },
+            exit = fadeOut() + slideOutVertically { -it / 2 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = if (controlsVisible) 136.dp else 56.dp, start = 14.dp, end = 14.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = colors.surfaceContainerHigh.copy(alpha = 0.97f),
+                shadowElevation = 6.dp
+            ) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.RecordVoiceOver, null, tint = colors.primary, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Neural Read Aloud", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { ttsPlayer.stop(); playbackState = ReadAloudPlaybackState.Stopped; readAloudOpen = false }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.Close, "Close read aloud", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    when (val vp = voicePackState) {
+                        is VoicePackState.NotInstalled, is VoicePackState.Failed -> {
+                            val err = (vp as? VoicePackState.Failed)?.message
+                            Text(
+                                err ?: "Download the offline English neural voice once (~63 MB) to read PDFs aloud with no internet or API keys.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (err != null) colors.error else colors.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        val ok = VoicePackManager.downloadAndInstall(context) { st -> voicePackState = st }
+                                        if (ok) startReadAloud(currentPage)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = CircleShape
+                            ) {
+                                Icon(Icons.Rounded.Download, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Download voice pack")
+                            }
+                        }
+                        is VoicePackState.Downloading -> {
+                            Text("Downloading voice pack… ${vp.progress}%", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            LinearProgressIndicator(progress = { vp.progress / 100f }, modifier = Modifier.fillMaxWidth())
+                        }
+                        is VoicePackState.Extracting -> {
+                            Text("Installing voice pack on device…", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        is VoicePackState.Installed -> {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilledIconButton(onClick = {
+                                    when (playbackState) {
+                                        ReadAloudPlaybackState.Stopped -> startReadAloud(currentPage)
+                                        ReadAloudPlaybackState.Playing, ReadAloudPlaybackState.Paused -> ttsPlayer.togglePause { playbackState = it }
+                                        ReadAloudPlaybackState.Preparing -> Unit
+                                    }
+                                }) {
+                                    Icon(
+                                        when (playbackState) {
+                                            ReadAloudPlaybackState.Playing -> Icons.Rounded.Pause
+                                            else -> Icons.Rounded.PlayArrow
+                                        },
+                                        "Play or pause"
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { ttsPlayer.stop(); playbackState = ReadAloudPlaybackState.Stopped; readAloudStatusNote = "Stopped" },
+                                    enabled = playbackState != ReadAloudPlaybackState.Stopped
+                                ) { Icon(Icons.Rounded.Stop, "Stop") }
+                                Text(
+                                    when (playbackState) {
+                                        ReadAloudPlaybackState.Preparing -> "Generating speech…"
+                                        ReadAloudPlaybackState.Paused -> "Paused · Page ${currentPage + 1}"
+                                        ReadAloudPlaybackState.Playing -> readAloudStatusNote.ifBlank { "Reading page ${currentPage + 1}" }
+                                        ReadAloudPlaybackState.Stopped -> readAloudStatusNote.ifBlank { "Ready · offline voice" }
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+                                OutlinedButton(
+                                    onClick = {
+                                        val nextIdx = (speeds.indexOfFirst { abs(it - readSpeed) < 0.05f } + 1) % speeds.size
+                                        readSpeed = speeds[nextIdx]
+                                        ttsPlayer.speed = readSpeed
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    shape = CircleShape
+                                ) { Text("${readSpeed}×", style = MaterialTheme.typography.labelMedium) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
             visible = controlsVisible,
             enter = slideInVertically { -it } + fadeIn(),
             exit = slideOutVertically { -it } + fadeOut(),
@@ -6338,6 +6563,23 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
                                 "Page ${currentPage + 1} of ${book.pages}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = {
+                            if (readAloudOpen && playbackState == ReadAloudPlaybackState.Stopped) {
+                                readAloudOpen = false
+                            } else {
+                                readAloudOpen = true
+                                voicePackState = VoicePackManager.currentState(context)
+                                if (VoicePackManager.isInstalled(context) && playbackState == ReadAloudPlaybackState.Stopped) {
+                                    startReadAloud(currentPage)
+                                }
+                            }
+                        }) {
+                            Icon(
+                                Icons.Rounded.RecordVoiceOver,
+                                contentDescription = "Read aloud",
+                                tint = if (readAloudOpen || playbackState != ReadAloudPlaybackState.Stopped) colors.primary else colors.onSurface
                             )
                         }
                         IconButton(onClick = {
