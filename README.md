@@ -55,6 +55,10 @@ git push origin v1.0.1
 
 The workflow builds a release APK and attaches `Bookshelf.apk` to the release. Releases signed with the configured stable key can install over earlier releases signed with that same key.
 
+## Web PWA (PC & Browser)
+
+A standalone, installable Progressive Web App lives in `web/` and deploys automatically to GitHub Pages via `.github/workflows/pages.yml`. Once **Settings → Pages → Source: GitHub Actions** is enabled on GitHub, open the published site in Chrome or Edge and click **Install app** to use Bookshelf offline on desktop or mobile.
+
 ## Technology
 
 - Kotlin and Jetpack Compose

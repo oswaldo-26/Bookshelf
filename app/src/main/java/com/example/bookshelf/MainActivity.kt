@@ -72,6 +72,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -95,6 +96,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -570,11 +572,265 @@ private fun buildRichHiddenTransformedText(text: String, quoteColor: Color): Tra
     return TransformedText(annotated, mapping)
 }
 
+private const val RT_BOLD = 1
+private const val RT_ITALIC = 2
+private const val RT_UNDERLINE = 4
+private const val RT_STRIKE = 8
+private const val RT_H1 = 16
+private const val RT_H2 = 32
+private const val RT_H3 = 64
+private const val RT_QUOTE = 128
+private const val RT_INLINE_MASK = RT_BOLD or RT_ITALIC or RT_UNDERLINE or RT_STRIKE
+private const val RT_BLOCK_MASK = RT_H1 or RT_H2 or RT_H3 or RT_QUOTE
+
+private data class NativeRichDoc(
+    val plainText: String,
+    val charMasks: IntArray
+)
+
+private fun parseMarkdownToNativeDoc(markdown: String): NativeRichDoc {
+    if (markdown.isEmpty()) return NativeRichDoc("", IntArray(0))
+    val n = markdown.length
+    val hidden = BooleanArray(n)
+    val styleMask = IntArray(n)
+
+    fun applyBit(start: Int, end: Int, bit: Int) {
+        for (k in start.coerceAtLeast(0) until end.coerceAtMost(n)) {
+            styleMask[k] = styleMask[k] or bit
+        }
+    }
+
+    var lineStart = 0
+    while (lineStart <= n) {
+        val nextNewline = markdown.indexOf('\n', lineStart)
+        val lineEnd = if (nextNewline >= 0) nextNewline else n
+        val block = parseRichBlockLine(markdown.substring(lineStart, lineEnd))
+        if (block.prefixLength > 0) {
+            for (k in lineStart until (lineStart + block.prefixLength).coerceAtMost(n)) hidden[k] = true
+        }
+        val contentStart = lineStart + block.prefixLength
+        when (block.type) {
+            "h1" -> applyBit(contentStart, lineEnd, RT_H1)
+            "h2" -> applyBit(contentStart, lineEnd, RT_H2)
+            "h3" -> applyBit(contentStart, lineEnd, RT_H3)
+            "quote" -> applyBit(contentStart, lineEnd, RT_QUOTE)
+        }
+        if (nextNewline < 0) break
+        lineStart = nextNewline + 1
+    }
+
+    fun collectInline(rangeStart: Int, rangeEnd: Int) {
+        if (rangeStart >= rangeEnd) return
+        findRichMarkerSpans(markdown.substring(rangeStart, rangeEnd)).forEach { span ->
+            val os = rangeStart + span.openStart
+            val oe = rangeStart + span.openEnd
+            val cs = rangeStart + span.closeStart
+            val ce = rangeStart + span.closeEnd
+            for (k in os until oe) hidden[k] = true
+            for (k in cs until ce) hidden[k] = true
+            val bit = when (span.marker) {
+                "***" -> RT_BOLD or RT_ITALIC
+                "**" -> RT_BOLD
+                "*" -> RT_ITALIC
+                "__" -> RT_UNDERLINE
+                "~~" -> RT_STRIKE
+                else -> 0
+            }
+            if (bit != 0) applyBit(oe, cs, bit)
+            collectInline(oe, cs)
+        }
+    }
+    collectInline(0, n)
+
+    val outText = StringBuilder(n)
+    val outMasks = IntArray(n)
+    var outLen = 0
+    for (i in 0 until n) {
+        if (!hidden[i]) {
+            outText.append(markdown[i])
+            outMasks[outLen++] = styleMask[i]
+        }
+    }
+    return NativeRichDoc(outText.toString(), outMasks.copyOf(outLen))
+}
+
+private fun serializeNativeDocToMarkdown(plainText: String, charMasks: IntArray): String {
+    if (plainText.isEmpty()) return ""
+    var hasAnyStyle = false
+    for (m in charMasks) {
+        if (m != 0) { hasAnyStyle = true; break }
+    }
+    if (!hasAnyStyle) return plainText
+
+    val result = StringBuilder(plainText.length + 32)
+    var lineStart = 0
+    val n = plainText.length
+    while (lineStart <= n) {
+        val nextNewline = plainText.indexOf('\n', lineStart)
+        val lineEnd = if (nextNewline >= 0) nextNewline else n
+        var blockMask = 0
+        for (i in lineStart until lineEnd) {
+            val bm = charMasks.getOrElse(i) { 0 } and RT_BLOCK_MASK
+            if (bm != 0) { blockMask = bm; break }
+        }
+        when {
+            (blockMask and RT_H1) != 0 -> result.append("# ")
+            (blockMask and RT_H2) != 0 -> result.append("## ")
+            (blockMask and RT_H3) != 0 -> result.append("### ")
+            (blockMask and RT_QUOTE) != 0 -> result.append("> ")
+        }
+        var runStart = lineStart
+        while (runStart < lineEnd) {
+            val inlineMask = charMasks.getOrElse(runStart) { 0 } and RT_INLINE_MASK
+            var runEnd = runStart + 1
+            while (runEnd < lineEnd && (charMasks.getOrElse(runEnd) { 0 } and RT_INLINE_MASK) == inlineMask) {
+                runEnd++
+            }
+            val slice = plainText.substring(runStart, runEnd)
+            if (inlineMask == 0 || slice.isBlank()) {
+                result.append(slice)
+            } else {
+                val lead = slice.takeWhile { it.isWhitespace() }
+                val trail = slice.takeLastWhile { it.isWhitespace() }
+                val core = slice.trim()
+                val bold = (inlineMask and RT_BOLD) != 0
+                val italic = (inlineMask and RT_ITALIC) != 0
+                val underline = (inlineMask and RT_UNDERLINE) != 0
+                val strike = (inlineMask and RT_STRIKE) != 0
+                val open = buildString {
+                    if (strike) append("~~")
+                    if (underline) append("__")
+                    if (bold && italic) append("***")
+                    else if (bold) append("**")
+                    else if (italic) append("*")
+                }
+                val close = buildString {
+                    if (bold && italic) append("***")
+                    else if (bold) append("**")
+                    else if (italic) append("*")
+                    if (underline) append("__")
+                    if (strike) append("~~")
+                }
+                result.append(lead).append(open).append(core).append(close).append(trail)
+            }
+            runStart = runEnd
+        }
+        if (nextNewline < 0) break
+        result.append('\n')
+        lineStart = nextNewline + 1
+    }
+    return result.toString()
+}
+
+private fun adjustCharMasksForEdit(
+    oldText: String,
+    oldMasks: IntArray,
+    newText: String,
+    typingMask: Int
+): IntArray {
+    val oldLen = oldText.length
+    val newLen = newText.length
+    if (newLen == 0) return IntArray(0)
+    if (oldText == newText) return oldMasks
+
+    val minLen = minOf(oldLen, newLen)
+    var prefix = 0
+    while (prefix < minLen && oldText[prefix] == newText[prefix]) prefix++
+    var suffix = 0
+    while (suffix < minLen - prefix && oldText[oldLen - 1 - suffix] == newText[newLen - 1 - suffix]) suffix++
+
+    val newMasks = IntArray(newLen)
+    if (prefix > 0) {
+        System.arraycopy(oldMasks, 0, newMasks, 0, prefix.coerceAtMost(oldMasks.size))
+    }
+    val insertEnd = newLen - suffix
+    val inheritedBlock = when {
+        prefix > 0 && oldText[prefix - 1] != '\n' -> oldMasks.getOrElse(prefix - 1) { 0 } and RT_BLOCK_MASK
+        else -> 0
+    }
+    val fillMask = (typingMask and RT_INLINE_MASK) or inheritedBlock
+    for (i in prefix until insertEnd) {
+        newMasks[i] = if (newText[i] == '\n') 0 else fillMask
+    }
+    if (suffix > 0) {
+        val oldSuffixStart = oldLen - suffix
+        val newSuffixStart = newLen - suffix
+        for (k in 0 until suffix) {
+            newMasks[newSuffixStart + k] = oldMasks.getOrElse(oldSuffixStart + k) { 0 }
+        }
+    }
+    return newMasks
+}
+
+private class NativeSpanVisualTransformation(
+    private val masksProvider: () -> IntArray,
+    private val quoteColor: Color
+) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val raw = text.text
+        val n = raw.length
+        if (n == 0) return TransformedText(text, OffsetMapping.Identity)
+        val masks = masksProvider()
+        val annotated = buildAnnotatedString {
+            append(raw)
+            var runStart = 0
+            while (runStart < n) {
+                val mask = masks.getOrElse(runStart) { 0 }
+                var runEnd = runStart + 1
+                while (runEnd < n && masks.getOrElse(runEnd) { 0 } == mask) runEnd++
+                if (mask != 0) {
+                    val underline = (mask and RT_UNDERLINE) != 0
+                    val strike = (mask and RT_STRIKE) != 0
+                    val isHeading = (mask and (RT_H1 or RT_H2 or RT_H3)) != 0
+                    val fontSize = when {
+                        (mask and RT_H1) != 0 -> 1.45.em
+                        (mask and RT_H2) != 0 -> 1.28.em
+                        (mask and RT_H3) != 0 -> 1.14.em
+                        else -> androidx.compose.ui.unit.TextUnit.Unspecified
+                    }
+                    addStyle(
+                        SpanStyle(
+                            fontWeight = if ((mask and RT_BOLD) != 0 || isHeading) FontWeight.Bold else null,
+                            fontStyle = if ((mask and RT_ITALIC) != 0 || (mask and RT_QUOTE) != 0) FontStyle.Italic else null,
+                            textDecoration = textDecorationFor(underline, strike),
+                            fontSize = fontSize,
+                            color = if ((mask and RT_QUOTE) != 0) quoteColor else Color.Unspecified
+                        ),
+                        runStart,
+                        runEnd
+                    )
+                }
+                runStart = runEnd
+            }
+        }
+        return TransformedText(annotated, OffsetMapping.Identity)
+    }
+}
+
 private class RichTextVisualTransformation(
     private val quoteColor: Color
 ) : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText =
-        buildRichHiddenTransformedText(text.text, quoteColor)
+    private var lastText: String? = null
+    private var lastResult: TransformedText? = null
+
+    override fun filter(text: AnnotatedString): TransformedText {
+        val raw = text.text
+        if (raw == lastText) {
+            lastResult?.let { return it }
+        }
+        val result = if (raw.isEmpty() || (
+                !raw.contains('*') && !raw.contains('_') && !raw.contains('~') &&
+                    !raw.contains('#') && !raw.contains('>')
+                )
+        ) {
+            TransformedText(text, OffsetMapping.Identity)
+        } else {
+            buildRichHiddenTransformedText(raw, quoteColor)
+        }
+        lastText = raw
+        lastResult = result
+        return result
+    }
 }
 
 private fun parseRichTextRuns(text: String): List<StyledTextRun> {
@@ -3641,8 +3897,13 @@ fun WritingWorkspace(
 @Composable
 private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapters: List<WritingChapter>, onBack: () -> Unit, onSelectChapter: (String) -> Unit, onProjectTitle: String) {
     var title by remember(chapter.id) { mutableStateOf(chapter.title) }
-    var bodyValue by remember(chapter.id) { mutableStateOf(TextFieldValue(chapter.body)) }
+    val initialDoc = remember(chapter.id) { parseMarkdownToNativeDoc(chapter.body) }
+    var bodyValue by remember(chapter.id) { mutableStateOf(TextFieldValue(initialDoc.plainText)) }
+    var charMasks by remember(chapter.id) { mutableStateOf(initialDoc.charMasks) }
+    var typingMask by remember(chapter.id) { mutableIntStateOf(0) }
+    var styleVersion by remember(chapter.id) { mutableIntStateOf(0) }
     val body = bodyValue.text
+    val markdownBody = remember(body, styleVersion) { serializeNativeDocToMarkdown(body, charMasks) }
     var saveState by remember(chapter.id) { mutableStateOf("Saved on this device") }
     var textSize by remember(chapter.id) { mutableFloatStateOf(18f) }
     var focusMode by remember(chapter.id) { mutableStateOf(false) }
@@ -3665,47 +3926,86 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
     var replaceText by remember(chapter.id) { mutableStateOf("") }
     var findMatchCase by remember(chapter.id) { mutableStateOf(false) }
     var findWholeWord by remember(chapter.id) { mutableStateOf(false) }
-    var undoStack by remember(chapter.id) { mutableStateOf(emptyList<String>()) }
-    var redoStack by remember(chapter.id) { mutableStateOf(emptyList<String>()) }
+    var undoStack by remember(chapter.id) { mutableStateOf(emptyList<Triple<String, IntArray, TextRange>>()) }
+    var redoStack by remember(chapter.id) { mutableStateOf(emptyList<Triple<String, IntArray, TextRange>>()) }
+    var lastUndoPushAt by remember(chapter.id) { mutableLongStateOf(0L) }
     val editorFocus = remember(chapter.id) { FocusRequester() }
+    val editorScroll = rememberScrollState()
+    LaunchedEffect(chapter.id) { editorScroll.scrollTo(0) }
     val scope = rememberCoroutineScope()
     var lastCheckpointAt by remember(chapter.id) { mutableLongStateOf(0L) }
     val latestTitle by rememberUpdatedState(title)
-    val latestBody by rememberUpdatedState(body)
+    val latestMarkdownBody by rememberUpdatedState(markdownBody)
     val colors = MaterialTheme.colorScheme
     val quoteColor = colors.onSurfaceVariant
-    val richTransformation = remember(quoteColor) { RichTextVisualTransformation(quoteColor) }
-    val activeStyleFlags = remember(body, bodyValue.selection) {
-        val cursor = bodyValue.selection.min.coerceIn(0, body.length)
-        val lineStart = body.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)).let { if (cursor == 0 || it < 0) 0 else it + 1 }
-        val lineEnd = body.indexOf('\n', cursor).let { if (it < 0) body.length else it }
-        val line = body.substring(lineStart, lineEnd)
-        val blockType = parseRichBlockLine(line).type
-        val relCursor = (cursor - lineStart).coerceIn(0, line.length)
-        val markers = mutableSetOf<String>()
-        fun scanActive(start: Int, end: Int) {
-            if (start >= end) return
-            findRichMarkerSpans(line.substring(start, end)).forEach { span ->
-                val os = start + span.openStart
-                val ce = start + span.closeEnd
-                if (relCursor in os..ce) {
-                    if (span.marker == "***") { markers += "**"; markers += "*" }
-                    else markers += span.marker
-                }
-                scanActive(start + span.openEnd, start + span.closeStart)
-            }
+    val nativeTransformation = remember(quoteColor) {
+        NativeSpanVisualTransformation(masksProvider = { charMasks }, quoteColor = quoteColor)
+    }
+    fun recordUndoSnapshot(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (force || undoStack.isEmpty() || now - lastUndoPushAt >= 650L) {
+            undoStack = (undoStack + Triple(body, charMasks.copyOf(), bodyValue.selection)).takeLast(40)
+            lastUndoPushAt = now
         }
-        scanActive(0, line.length)
-        blockType to markers
+        redoStack = emptyList()
+    }
+    val activeStyleFlags by remember(bodyValue, styleVersion) {
+        derivedStateOf {
+            val sel = bodyValue.selection
+            val activeInline = if (sel.collapsed) {
+                typingMask and RT_INLINE_MASK
+            } else {
+                var mask = RT_INLINE_MASK
+                for (i in sel.min.coerceAtLeast(0) until sel.max.coerceAtMost(charMasks.size)) {
+                    mask = mask and charMasks[i]
+                }
+                mask
+            }
+            val cursor = sel.min.coerceIn(0, body.length)
+            val lineStart = body.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)).let { if (cursor == 0 || it < 0) 0 else it + 1 }
+            val lineEnd = body.indexOf('\n', cursor).let { if (it < 0) body.length else it }
+            var blockMask = 0
+            for (i in lineStart until lineEnd) {
+                val bm = charMasks.getOrElse(i) { 0 } and RT_BLOCK_MASK
+                if (bm != 0) { blockMask = bm; break }
+            }
+            val blockType = when {
+                (blockMask and RT_H1) != 0 -> "h1"
+                (blockMask and RT_H2) != 0 -> "h2"
+                (blockMask and RT_H3) != 0 -> "h3"
+                (blockMask and RT_QUOTE) != 0 -> "quote"
+                else -> "body"
+            }
+            blockType to activeInline
+        }
     }
     val activeBlockType = activeStyleFlags.first
-    val activeMarkers = activeStyleFlags.second
+    val activeInlineMask = activeStyleFlags.second
     val context = LocalContext.current
-    val previewChapters = remember(projectChapters, chapter.id, title, body) {
-        projectChapters.map { if (it.id == chapter.id) it.copy(title = title, body = body) else it }
+    val previewChapters = remember(projectChapters, chapter.id, title, markdownBody, readingMode) {
+        if (!readingMode) emptyList()
+        else projectChapters.map { if (it.id == chapter.id) it.copy(title = title, body = markdownBody) else it }
     }
-    val searchMatches = remember(body, findText, findMatchCase, findWholeWord) {
-        findAllSearchMatches(body, findText, findMatchCase, findWholeWord)
+    val searchMatches = remember(body, findText, findMatchCase, findWholeWord, findReplaceOpen) {
+        if (!findReplaceOpen) emptyList()
+        else findAllSearchMatches(body, findText, findMatchCase, findWholeWord)
+    }
+    val editorStats by remember(body) {
+        derivedStateOf {
+            var words = 0
+            var inWord = false
+            for (ch in body) {
+                if (ch.isWhitespace()) {
+                    inWord = false
+                } else if (!inWord) {
+                    inWord = true
+                    words++
+                }
+            }
+            val chars = body.length
+            val mins = if (words > 0) (words / 200f).toInt().coerceAtLeast(1) else 0
+            Triple(words, chars, mins)
+        }
     }
 
     fun findNext(query: String = findText) {
@@ -3734,29 +4034,37 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
             ?: matches.firstOrNull { it.first >= selection.end }
             ?: matches.first()
         val updated = body.replaceRange(match.first, match.last + 1, replaceText)
-        undoStack = pushWritingHistory(undoStack, body); redoStack = emptyList()
+        recordUndoSnapshot(force = true)
+        charMasks = adjustCharMasksForEdit(body, charMasks, updated, typingMask)
         bodyValue = TextFieldValue(updated, TextRange(match.first + replaceText.length))
+        styleVersion++
     }
 
     fun replaceAllMatches(): Int {
         val matches = findAllSearchMatches(body, findText, findMatchCase, findWholeWord)
         if (matches.isEmpty()) return 0
         var updated = body
+        var updatedMasks = charMasks
         matches.asReversed().forEach { range ->
-            updated = updated.replaceRange(range.first, range.last + 1, replaceText)
+            val next = updated.replaceRange(range.first, range.last + 1, replaceText)
+            updatedMasks = adjustCharMasksForEdit(updated, updatedMasks, next, updatedMasks.getOrElse(range.first) { 0 })
+            updated = next
         }
-        undoStack = pushWritingHistory(undoStack, body); redoStack = emptyList()
+        recordUndoSnapshot(force = true)
+        charMasks = updatedMasks
         bodyValue = TextFieldValue(updated, TextRange(updated.length.coerceAtMost(bodyValue.selection.start)))
+        styleVersion++
         return matches.size
     }
 
     fun insertText(text: String) {
         val selection = bodyValue.selection
         val updated = body.replaceRange(selection.min, selection.max, text)
-        undoStack = pushWritingHistory(undoStack, body)
-        redoStack = emptyList()
+        recordUndoSnapshot(force = true)
+        charMasks = adjustCharMasksForEdit(body, charMasks, updated, typingMask)
         val cursor = selection.min + text.length
         bodyValue = TextFieldValue(updated, TextRange(cursor))
+        styleVersion++
         editorFocus.requestFocus()
     }
 
@@ -3782,97 +4090,55 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
         else insertText("“${selected.trim()}”")
     }
 
-    fun applyBlockPrefix(prefix: String, toggleIfSame: Boolean = true) {
+    fun toggleBlockStyle(blockBit: Int) {
         val selection = bodyValue.selection
         val lineStart = body.lastIndexOf('\n', (selection.min - 1).coerceAtLeast(0)).let { if (selection.min == 0 || it < 0) 0 else it + 1 }
         val lineEnd = body.indexOf('\n', selection.max).let { if (it < 0) body.length else it }
-        val selectedLines = body.substring(lineStart, lineEnd).split('\n')
-        val allHavePrefix = prefix.isNotEmpty() && selectedLines.all { it.startsWith(prefix) }
-        val transformed = selectedLines.map { line ->
-            val cleaned = parseRichBlockLine(line).content
-            when {
-                prefix.isEmpty() -> cleaned
-                toggleIfSame && allHavePrefix -> cleaned
-                else -> "$prefix$cleaned"
+        recordUndoSnapshot(force = true)
+        val nextMasks = charMasks.copyOf()
+        val hasBit = blockBit != 0 && (lineStart until lineEnd).any { (nextMasks.getOrElse(it) { 0 } and blockBit) != 0 }
+        val targetBit = if (hasBit) 0 else blockBit
+        for (i in lineStart until lineEnd.coerceAtMost(nextMasks.size)) {
+            if (body[i] != '\n') {
+                nextMasks[i] = (nextMasks[i] and RT_BLOCK_MASK.inv()) or targetBit
             }
-        }.joinToString("\n")
-        val updated = body.replaceRange(lineStart, lineEnd, transformed)
-        undoStack = pushWritingHistory(undoStack, body)
-        redoStack = emptyList()
-        bodyValue = TextFieldValue(updated, TextRange((lineStart + transformed.length).coerceAtMost(updated.length)))
+        }
+        charMasks = nextMasks
+        styleVersion++
         editorFocus.requestFocus()
     }
 
-    fun wrapSelectionWithMarker(marker: String) {
+    fun toggleInlineStyle(bit: Int) {
         val selection = bodyValue.selection
-        val start = selection.min
-        val end = selection.max
-        if (start == end) {
-            val updated = body.replaceRange(start, end, "$marker$marker")
-            undoStack = pushWritingHistory(undoStack, body)
-            redoStack = emptyList()
-            bodyValue = TextFieldValue(updated, TextRange(start + marker.length))
+        if (selection.collapsed) {
+            typingMask = typingMask xor bit
             editorFocus.requestFocus()
             return
         }
-        val selected = body.substring(start, end)
-        val hasSurrounding = start >= marker.length && end + marker.length <= body.length &&
-            body.substring(start - marker.length, start) == marker &&
-            body.substring(end, end + marker.length) == marker
-        val hasInside = selected.length >= marker.length * 2 &&
-            selected.startsWith(marker) && selected.endsWith(marker)
-        undoStack = pushWritingHistory(undoStack, body)
-        redoStack = emptyList()
-        bodyValue = when {
-            hasSurrounding -> {
-                val updated = body.removeRange(end, end + marker.length).removeRange(start - marker.length, start)
-                TextFieldValue(updated, TextRange(start - marker.length, end - marker.length))
-            }
-            hasInside -> {
-                val unwrapped = selected.substring(marker.length, selected.length - marker.length)
-                val updated = body.replaceRange(start, end, unwrapped)
-                TextFieldValue(updated, TextRange(start, start + unwrapped.length))
-            }
-            selected.contains('\n') -> {
-                val transformed = selected.split('\n').joinToString("\n") { line ->
-                    val leading = line.takeWhile { it.isWhitespace() }
-                    val trailing = line.takeLastWhile { it.isWhitespace() }
-                    val core = line.trim()
-                    if (core.isEmpty()) line
-                    else if (core.length >= marker.length * 2 && core.startsWith(marker) && core.endsWith(marker)) {
-                        "$leading${core.substring(marker.length, core.length - marker.length)}$trailing"
-                    } else "$leading$marker$core$marker$trailing"
-                }
-                val updated = body.replaceRange(start, end, transformed)
-                TextFieldValue(updated, TextRange(start, start + transformed.length))
-            }
-            else -> {
-                val leading = selected.takeWhile { it.isWhitespace() }
-                val trailing = selected.takeLastWhile { it.isWhitespace() }
-                val core = selected.trim()
-                if (core.isEmpty()) {
-                    val updated = body.replaceRange(start, end, "$marker$selected$marker")
-                    TextFieldValue(updated, TextRange(start + marker.length, end + marker.length))
-                } else {
-                    val wrapped = "$leading$marker$core$marker$trailing"
-                    val updated = body.replaceRange(start, end, wrapped)
-                    TextFieldValue(updated, TextRange(start + leading.length + marker.length, start + leading.length + marker.length + core.length))
-                }
-            }
+        val start = selection.min.coerceAtLeast(0)
+        val end = selection.max.coerceAtMost(charMasks.size)
+        if (start >= end) return
+        recordUndoSnapshot(force = true)
+        val nextMasks = charMasks.copyOf()
+        val allHave = (start until end).all { (nextMasks[it] and bit) != 0 }
+        for (i in start until end) {
+            nextMasks[i] = if (allHave) nextMasks[i] and bit.inv() else nextMasks[i] or bit
         }
+        charMasks = nextMasks
+        styleVersion++
         editorFocus.requestFocus()
     }
 
     val currentChapterIndex = projectChapters.indexOfFirst { it.id == chapter.id }.coerceAtLeast(0)
 
-    LaunchedEffect(chapter.id, title, body) {
-        saveState = "Saving…"
-        delay(450)
+    LaunchedEffect(chapter.id, title, markdownBody) {
+        delay(650)
+        if (saveState != "Saved on this device" && saveState != "Save failed") saveState = "Saving…"
         try {
-            withContext(Dispatchers.IO) { s.saveWritingChapter(chapter.id, title, body) }
+            withContext(Dispatchers.IO) { s.saveWritingChapter(chapter.id, title, markdownBody) }
             saveState = "Saved on this device"
             if (lastCheckpointAt > 0L && System.currentTimeMillis() - lastCheckpointAt >= 5 * 60 * 1000L) {
-                withContext(Dispatchers.IO) { s.createWritingCheckpoint(chapter.id, title, body) }
+                withContext(Dispatchers.IO) { s.createWritingCheckpoint(chapter.id, title, markdownBody) }
                 lastCheckpointAt = System.currentTimeMillis()
             }
         } catch (_: Exception) { saveState = "Save failed" }
@@ -3882,14 +4148,14 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
         lastCheckpointAt = System.currentTimeMillis()
     }
     DisposableEffect(chapter.id) {
-        onDispose { s.saveWritingChapter(chapter.id, latestTitle, latestBody) }
+        onDispose { s.saveWritingChapter(chapter.id, latestTitle, latestMarkdownBody) }
     }
     LaunchedEffect(findReplaceOpen) {
         if (!findReplaceOpen && !readingMode && bodyValue.selection.length > 0) editorFocus.requestFocus()
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 12.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxSize().imePadding()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back to chapters") }
             Column(Modifier.weight(1f)) {
                 if (!focusMode) Text(onProjectTitle, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -3960,189 +4226,239 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
                 }
             }
         } else {
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = title,
-            onValueChange = { title = it },
-            modifier = Modifier.fillMaxWidth(),
-            textStyle = MaterialTheme.typography.headlineSmall.copy(fontFamily = FontFamily.Serif),
-            placeholder = { Text("Chapter title") },
-            singleLine = true,
-            shape = MaterialTheme.shapes.large
-        )
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = {
-                if (undoStack.isNotEmpty()) {
-                    redoStack = pushWritingHistory(redoStack, body)
-                    bodyValue = TextFieldValue(undoStack.last(), TextRange(undoStack.last().length))
-                    undoStack = undoStack.dropLast(1)
+        // Clean Google Docs-style scrollable sheet with title + body flowing together
+        Surface(
+            Modifier.weight(1f).fillMaxWidth().padding(horizontal = if (focusMode) 8.dp else 12.dp),
+            shape = MaterialTheme.shapes.extraLarge,
+            color = colors.surface
+        ) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(editorScroll)
+                    .padding(horizontal = if (focusMode) 22.dp else 18.dp, vertical = 18.dp)
+            ) {
+                BasicTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = MaterialTheme.typography.headlineSmall.copy(
+                        fontFamily = FontFamily.Serif,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onSurface
+                    ),
+                    singleLine = true,
+                    cursorBrush = SolidColor(colors.primary),
+                    decorationBox = { inner ->
+                        Box(Modifier.fillMaxWidth()) {
+                            if (title.isEmpty()) Text("Chapter title", style = MaterialTheme.typography.headlineSmall.copy(fontFamily = FontFamily.Serif, color = colors.onSurfaceVariant.copy(alpha = 0.55f)))
+                            inner()
+                        }
+                    }
+                )
+                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = colors.outlineVariant.copy(alpha = 0.45f))
+                BasicTextField(
+                    value = bodyValue,
+                    onValueChange = { value ->
+                        if (value.text != body) {
+                            recordUndoSnapshot(force = false)
+                            charMasks = adjustCharMasksForEdit(body, charMasks, value.text, typingMask)
+                            styleVersion++
+                        } else if (value.selection != bodyValue.selection && value.selection.collapsed) {
+                            val idx = (value.selection.min - 1).coerceIn(0, (charMasks.size - 1).coerceAtLeast(0))
+                            typingMask = if (charMasks.isEmpty() || value.selection.min == 0) 0 else charMasks[idx] and RT_INLINE_MASK
+                        }
+                        bodyValue = value
+                    },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 420.dp).focusRequester(editorFocus),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = textSize.sp,
+                        lineHeight = (textSize * 1.6f).sp,
+                        fontFamily = activeFontFamily,
+                        textAlign = activeTextAlign,
+                        color = colors.onSurface
+                    ),
+                    cursorBrush = SolidColor(colors.primary),
+                    visualTransformation = nativeTransformation,
+                    decorationBox = { inner ->
+                        Box(Modifier.fillMaxWidth()) {
+                            if (body.isEmpty()) Text("Start writing your chapter…", style = MaterialTheme.typography.bodyLarge.copy(fontSize = textSize.sp, color = colors.onSurfaceVariant.copy(alpha = 0.5f)))
+                            inner()
+                        }
+                    }
+                )
+                Spacer(Modifier.height(64.dp))
+            }
+        }
+        val wordCount = editorStats.first
+        val characterCount = editorStats.second
+        val readingMinutes = editorStats.third
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("$wordCount words · $characterCount chars · $readingMinutes min read", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (saveState == "Save failed") TextButton(onClick = { s.saveWritingChapter(chapter.id, title, markdownBody); saveState = "Saved on this device" }) { Text("Retry") }
+                IconButton(onClick = { projectChapters.getOrNull(currentChapterIndex - 1)?.let { onSelectChapter(it.id) } }, enabled = currentChapterIndex > 0, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Previous chapter", modifier = Modifier.size(16.dp))
                 }
-            }, enabled = undoStack.isNotEmpty()) { Icon(Icons.Rounded.Undo, "Undo") }
-            IconButton(onClick = {
-                if (redoStack.isNotEmpty()) {
-                    undoStack = pushWritingHistory(undoStack, body)
-                    bodyValue = TextFieldValue(redoStack.last(), TextRange(redoStack.last().length))
-                    redoStack = redoStack.dropLast(1)
+                Box {
+                    TextButton(onClick = { chapterMenuOpen = true }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text("${currentChapterIndex + 1}/${projectChapters.size}", style = MaterialTheme.typography.labelSmall)
+                    }
+                    DropdownMenu(expanded = chapterMenuOpen, onDismissRequest = { chapterMenuOpen = false }) {
+                        projectChapters.forEachIndexed { index, item ->
+                            DropdownMenuItem(
+                                text = { Text("${index + 1}. ${item.title}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                leadingIcon = if (item.id == chapter.id) ({ Icon(Icons.Rounded.Edit, null) }) else null,
+                                onClick = { chapterMenuOpen = false; onSelectChapter(item.id) }
+                            )
+                        }
+                    }
                 }
-            }, enabled = redoStack.isNotEmpty()) { Icon(Icons.Rounded.Redo, "Redo") }
-            val activeBg = colors.primaryContainer
-            val activeTint = colors.onPrimaryContainer
-            val inactiveTint = colors.onSurfaceVariant
-            FilledIconButton(
-                onClick = { wrapSelectionWithMarker("**") },
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = if ("**" in activeMarkers) activeBg else Color.Transparent,
-                    contentColor = if ("**" in activeMarkers) activeTint else inactiveTint
-                )
-            ) { Icon(Icons.Rounded.FormatBold, "Bold") }
-            FilledIconButton(
-                onClick = { wrapSelectionWithMarker("*") },
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = if ("*" in activeMarkers) activeBg else Color.Transparent,
-                    contentColor = if ("*" in activeMarkers) activeTint else inactiveTint
-                )
-            ) { Icon(Icons.Rounded.FormatItalic, "Italic") }
-            FilledIconButton(
-                onClick = { wrapSelectionWithMarker("__") },
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = if ("__" in activeMarkers) activeBg else Color.Transparent,
-                    contentColor = if ("__" in activeMarkers) activeTint else inactiveTint
-                )
-            ) { Icon(Icons.Rounded.FormatUnderlined, "Underline") }
-            FilledIconButton(
-                onClick = { wrapSelectionWithMarker("~~") },
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = if ("~~" in activeMarkers) activeBg else Color.Transparent,
-                    contentColor = if ("~~" in activeMarkers) activeTint else inactiveTint
-                )
-            ) { Icon(Icons.Rounded.FormatStrikethrough, "Strikethrough") }
-            Box {
+                IconButton(onClick = { projectChapters.getOrNull(currentChapterIndex + 1)?.let { onSelectChapter(it.id) } }, enabled = currentChapterIndex < projectChapters.lastIndex, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next chapter", modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+        // Bottom formatting toolbar pinned smoothly right above the keyboard (Google Docs style)
+        Surface(color = colors.surfaceContainerLow, tonalElevation = 2.dp) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = {
+                    if (undoStack.isNotEmpty()) {
+                        redoStack = (redoStack + Triple(body, charMasks.copyOf(), bodyValue.selection)).takeLast(40)
+                        val (prevText, prevMasks, prevSel) = undoStack.last()
+                        charMasks = prevMasks
+                        bodyValue = TextFieldValue(prevText, TextRange(prevSel.start.coerceIn(0, prevText.length), prevSel.end.coerceIn(0, prevText.length)))
+                        styleVersion++
+                        undoStack = undoStack.dropLast(1)
+                    }
+                }, enabled = undoStack.isNotEmpty()) { Icon(Icons.Rounded.Undo, "Undo") }
+                IconButton(onClick = {
+                    if (redoStack.isNotEmpty()) {
+                        undoStack = (undoStack + Triple(body, charMasks.copyOf(), bodyValue.selection)).takeLast(40)
+                        val (nextText, nextMasks, nextSel) = redoStack.last()
+                        charMasks = nextMasks
+                        bodyValue = TextFieldValue(nextText, TextRange(nextSel.start.coerceIn(0, nextText.length), nextSel.end.coerceIn(0, nextText.length)))
+                        styleVersion++
+                        redoStack = redoStack.dropLast(1)
+                    }
+                }, enabled = redoStack.isNotEmpty()) { Icon(Icons.Rounded.Redo, "Redo") }
+                val activeBg = colors.primaryContainer
+                val activeTint = colors.onPrimaryContainer
+                val inactiveTint = colors.onSurfaceVariant
                 FilledIconButton(
-                    onClick = { headingMenuOpen = true },
+                    onClick = { toggleInlineStyle(RT_BOLD) },
                     colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = if (activeBlockType in listOf("h1", "h2", "h3")) activeBg else Color.Transparent,
-                        contentColor = if (activeBlockType in listOf("h1", "h2", "h3")) activeTint else inactiveTint
+                        containerColor = if ((activeInlineMask and RT_BOLD) != 0) activeBg else Color.Transparent,
+                        contentColor = if ((activeInlineMask and RT_BOLD) != 0) activeTint else inactiveTint
                     )
-                ) { Icon(Icons.Rounded.Title, "Heading style") }
-                DropdownMenu(expanded = headingMenuOpen, onDismissRequest = { headingMenuOpen = false }) {
-                    DropdownMenuItem(text = { Text("Normal text", fontWeight = if (activeBlockType == "body") FontWeight.SemiBold else FontWeight.Normal) }, onClick = { headingMenuOpen = false; applyBlockPrefix("", toggleIfSame = false) })
-                    DropdownMenuItem(text = { Text("Heading 1", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = if (activeBlockType == "h1") colors.primary else colors.onSurface) }, onClick = { headingMenuOpen = false; applyBlockPrefix("# ") })
-                    DropdownMenuItem(text = { Text("Heading 2", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = if (activeBlockType == "h2") colors.primary else colors.onSurface) }, onClick = { headingMenuOpen = false; applyBlockPrefix("## ") })
-                    DropdownMenuItem(text = { Text("Heading 3", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = if (activeBlockType == "h3") colors.primary else colors.onSurface) }, onClick = { headingMenuOpen = false; applyBlockPrefix("### ") })
-                }
-            }
-            FilledIconButton(
-                onClick = { applyBlockPrefix("> ") },
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = if (activeBlockType == "quote") activeBg else Color.Transparent,
-                    contentColor = if (activeBlockType == "quote") activeTint else inactiveTint
-                )
-            ) { Icon(Icons.Rounded.FormatQuote, "Blockquote") }
-            Box {
-                IconButton(onClick = { alignMenuOpen = true }) {
-                    Icon(
-                        when (s.writingAlign) {
-                            1 -> Icons.Rounded.FormatAlignCenter
-                            2 -> Icons.Rounded.FormatAlignRight
-                            3 -> Icons.Rounded.FormatAlignJustify
-                            else -> Icons.Rounded.FormatAlignLeft
-                        },
-                        "Text alignment"
+                ) { Icon(Icons.Rounded.FormatBold, "Bold") }
+                FilledIconButton(
+                    onClick = { toggleInlineStyle(RT_ITALIC) },
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = if ((activeInlineMask and RT_ITALIC) != 0) activeBg else Color.Transparent,
+                        contentColor = if ((activeInlineMask and RT_ITALIC) != 0) activeTint else inactiveTint
                     )
-                }
-                DropdownMenu(expanded = alignMenuOpen, onDismissRequest = { alignMenuOpen = false }) {
-                    listOf(
-                        "Left" to Icons.Rounded.FormatAlignLeft,
-                        "Center" to Icons.Rounded.FormatAlignCenter,
-                        "Right" to Icons.Rounded.FormatAlignRight,
-                        "Justify" to Icons.Rounded.FormatAlignJustify
-                    ).forEachIndexed { index, (label, icon) ->
-                        DropdownMenuItem(
-                            text = { Text(label, fontWeight = if (s.writingAlign == index) FontWeight.SemiBold else FontWeight.Normal) },
-                            leadingIcon = { Icon(icon, null) },
-                            trailingIcon = if (s.writingAlign == index) ({ Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp)) }) else null,
-                            onClick = { alignMenuOpen = false; s.writingAlign = index; s.save() }
+                ) { Icon(Icons.Rounded.FormatItalic, "Italic") }
+                FilledIconButton(
+                    onClick = { toggleInlineStyle(RT_UNDERLINE) },
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = if ((activeInlineMask and RT_UNDERLINE) != 0) activeBg else Color.Transparent,
+                        contentColor = if ((activeInlineMask and RT_UNDERLINE) != 0) activeTint else inactiveTint
+                    )
+                ) { Icon(Icons.Rounded.FormatUnderlined, "Underline") }
+                FilledIconButton(
+                    onClick = { toggleInlineStyle(RT_STRIKE) },
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = if ((activeInlineMask and RT_STRIKE) != 0) activeBg else Color.Transparent,
+                        contentColor = if ((activeInlineMask and RT_STRIKE) != 0) activeTint else inactiveTint
+                    )
+                ) { Icon(Icons.Rounded.FormatStrikethrough, "Strikethrough") }
+                Box {
+                    FilledIconButton(
+                        onClick = { headingMenuOpen = true },
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = if (activeBlockType in listOf("h1", "h2", "h3")) activeBg else Color.Transparent,
+                            contentColor = if (activeBlockType in listOf("h1", "h2", "h3")) activeTint else inactiveTint
                         )
+                    ) { Icon(Icons.Rounded.Title, "Heading style") }
+                    DropdownMenu(expanded = headingMenuOpen, onDismissRequest = { headingMenuOpen = false }) {
+                        DropdownMenuItem(text = { Text("Normal text", fontWeight = if (activeBlockType == "body") FontWeight.SemiBold else FontWeight.Normal) }, onClick = { headingMenuOpen = false; toggleBlockStyle(0) })
+                        DropdownMenuItem(text = { Text("Heading 1", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = if (activeBlockType == "h1") colors.primary else colors.onSurface) }, onClick = { headingMenuOpen = false; toggleBlockStyle(RT_H1) })
+                        DropdownMenuItem(text = { Text("Heading 2", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = if (activeBlockType == "h2") colors.primary else colors.onSurface) }, onClick = { headingMenuOpen = false; toggleBlockStyle(RT_H2) })
+                        DropdownMenuItem(text = { Text("Heading 3", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = if (activeBlockType == "h3") colors.primary else colors.onSurface) }, onClick = { headingMenuOpen = false; toggleBlockStyle(RT_H3) })
                     }
                 }
-            }
-            Box {
-                TextButton(onClick = { fontMenuOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Text(writingFontLabel(s.writingFont), style = MaterialTheme.typography.labelMedium, fontFamily = activeFontFamily)
-                }
-                DropdownMenu(expanded = fontMenuOpen, onDismissRequest = { fontMenuOpen = false }) {
-                    (0 until writingFontCount).forEach { index ->
-                        DropdownMenuItem(
-                            text = { Text(writingFontLabel(index), fontFamily = writingFontFamily(index), fontWeight = if (s.writingFont == index) FontWeight.SemiBold else FontWeight.Normal) },
-                            trailingIcon = if (s.writingFont == index) ({ Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp)) }) else null,
-                            onClick = { fontMenuOpen = false; s.writingFont = index; s.save() }
+                FilledIconButton(
+                    onClick = { toggleBlockStyle(RT_QUOTE) },
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = if (activeBlockType == "quote") activeBg else Color.Transparent,
+                        contentColor = if (activeBlockType == "quote") activeTint else inactiveTint
+                    )
+                ) { Icon(Icons.Rounded.FormatQuote, "Blockquote") }
+                Box {
+                    IconButton(onClick = { alignMenuOpen = true }) {
+                        Icon(
+                            when (s.writingAlign) {
+                                1 -> Icons.Rounded.FormatAlignCenter
+                                2 -> Icons.Rounded.FormatAlignRight
+                                3 -> Icons.Rounded.FormatAlignJustify
+                                else -> Icons.Rounded.FormatAlignLeft
+                            },
+                            "Text alignment"
                         )
                     }
-                }
-            }
-            IconButton(onClick = { findReplaceOpen = true }) { Icon(Icons.Rounded.FindReplace, "Find and replace") }
-            IconButton(onClick = { revisionList = s.writingRevisions(chapter.id); historyOpen = true }) { Icon(Icons.Rounded.History, "Draft history") }
-            Box {
-                IconButton(onClick = { insertMenuOpen = true }) { Icon(Icons.Rounded.AddBox, "Insert writing element") }
-                DropdownMenu(expanded = insertMenuOpen, onDismissRequest = { insertMenuOpen = false }) {
-                    DropdownMenuItem(text = { Text("Bulleted list") }, leadingIcon = { Icon(Icons.Rounded.FormatListBulleted, null) }, onClick = { insertMenuOpen = false; insertList(false) })
-                    DropdownMenuItem(text = { Text("Numbered list") }, leadingIcon = { Icon(Icons.Rounded.FormatListNumbered, null) }, onClick = { insertMenuOpen = false; insertList(true) })
-                    DropdownMenuItem(text = { Text("Quote selected text") }, leadingIcon = { Icon(Icons.Rounded.FormatQuote, null) }, onClick = { insertMenuOpen = false; insertQuote() })
-                    DropdownMenuItem(text = { Text("Scene break") }, leadingIcon = { Icon(Icons.Rounded.HorizontalRule, null) }, onClick = { insertMenuOpen = false; insertText("\n\n* * *\n\n") })
-                    DropdownMenuItem(text = { Text("Em dash") }, onClick = { insertMenuOpen = false; insertText("—") })
-                    DropdownMenuItem(text = { Text("Ellipsis") }, onClick = { insertMenuOpen = false; insertText("…") })
-                }
-            }
-            TextButton(onClick = { textSize = (textSize - 1f).coerceAtLeast(14f) }, enabled = textSize > 14f, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("A−") }
-            TextButton(onClick = { textSize = (textSize + 1f).coerceAtMost(28f) }, enabled = textSize < 28f, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("A+") }
-        }
-        Surface(Modifier.weight(1f).fillMaxWidth(), shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLow) {
-            OutlinedTextField(
-                value = bodyValue,
-                onValueChange = { value ->
-                    if (value.text != body) { undoStack = pushWritingHistory(undoStack, body); redoStack = emptyList() }
-                    bodyValue = value
-                },
-                modifier = Modifier.fillMaxSize().focusRequester(editorFocus).padding(if (focusMode) 5.dp else 0.dp),
-                placeholder = { Text("Start writing your chapter…") },
-                textStyle = MaterialTheme.typography.bodyLarge.copy(
-                    fontSize = textSize.sp,
-                    lineHeight = (textSize * 1.55f).sp,
-                    fontFamily = activeFontFamily,
-                    textAlign = activeTextAlign
-                ),
-                visualTransformation = richTransformation,
-                shape = MaterialTheme.shapes.large
-            )
-        }
-        val wordCount = body.trim().split(Regex("\\s+")).count { it.isNotBlank() }
-        val characterCount = body.length
-        val readingMinutes = (wordCount / 200f).toInt().coerceAtLeast(if (wordCount > 0) 1 else 0)
-        Row(Modifier.fillMaxWidth().padding(top = 7.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("$wordCount words · $characterCount characters · $readingMinutes min read", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-            if (saveState == "Save failed") TextButton(onClick = { s.saveWritingChapter(chapter.id, title, body); saveState = "Saved on this device" }) { Text("Retry save") }
-        }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { projectChapters.getOrNull(currentChapterIndex - 1)?.let { onSelectChapter(it.id) } }, enabled = currentChapterIndex > 0) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Previous chapter")
-            }
-            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                TextButton(onClick = { chapterMenuOpen = true }) {
-                    Text("Chapter ${currentChapterIndex + 1} of ${projectChapters.size} · Jump", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                DropdownMenu(expanded = chapterMenuOpen, onDismissRequest = { chapterMenuOpen = false }) {
-                    projectChapters.forEachIndexed { index, item ->
-                        DropdownMenuItem(
-                            text = { Text("${index + 1}. ${item.title}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            leadingIcon = if (item.id == chapter.id) ({ Icon(Icons.Rounded.Edit, null) }) else null,
-                            onClick = { chapterMenuOpen = false; onSelectChapter(item.id) }
-                        )
+                    DropdownMenu(expanded = alignMenuOpen, onDismissRequest = { alignMenuOpen = false }) {
+                        listOf(
+                            "Left" to Icons.Rounded.FormatAlignLeft,
+                            "Center" to Icons.Rounded.FormatAlignCenter,
+                            "Right" to Icons.Rounded.FormatAlignRight,
+                            "Justify" to Icons.Rounded.FormatAlignJustify
+                        ).forEachIndexed { index, (label, icon) ->
+                            DropdownMenuItem(
+                                text = { Text(label, fontWeight = if (s.writingAlign == index) FontWeight.SemiBold else FontWeight.Normal) },
+                                leadingIcon = { Icon(icon, null) },
+                                trailingIcon = if (s.writingAlign == index) ({ Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp)) }) else null,
+                                onClick = { alignMenuOpen = false; s.writingAlign = index; s.save() }
+                            )
+                        }
                     }
                 }
-            }
-            IconButton(onClick = { projectChapters.getOrNull(currentChapterIndex + 1)?.let { onSelectChapter(it.id) } }, enabled = currentChapterIndex < projectChapters.lastIndex) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next chapter")
+                Box {
+                    TextButton(onClick = { fontMenuOpen = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(writingFontLabel(s.writingFont), style = MaterialTheme.typography.labelMedium, fontFamily = activeFontFamily)
+                    }
+                    DropdownMenu(expanded = fontMenuOpen, onDismissRequest = { fontMenuOpen = false }) {
+                        (0 until writingFontCount).forEach { index ->
+                            DropdownMenuItem(
+                                text = { Text(writingFontLabel(index), fontFamily = writingFontFamily(index), fontWeight = if (s.writingFont == index) FontWeight.SemiBold else FontWeight.Normal) },
+                                trailingIcon = if (s.writingFont == index) ({ Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp)) }) else null,
+                                onClick = { fontMenuOpen = false; s.writingFont = index; s.save() }
+                            )
+                        }
+                    }
+                }
+                IconButton(onClick = { findReplaceOpen = true }) { Icon(Icons.Rounded.FindReplace, "Find and replace") }
+                IconButton(onClick = { revisionList = s.writingRevisions(chapter.id); historyOpen = true }) { Icon(Icons.Rounded.History, "Draft history") }
+                Box {
+                    IconButton(onClick = { insertMenuOpen = true }) { Icon(Icons.Rounded.AddBox, "Insert writing element") }
+                    DropdownMenu(expanded = insertMenuOpen, onDismissRequest = { insertMenuOpen = false }) {
+                        DropdownMenuItem(text = { Text("Bulleted list") }, leadingIcon = { Icon(Icons.Rounded.FormatListBulleted, null) }, onClick = { insertMenuOpen = false; insertList(false) })
+                        DropdownMenuItem(text = { Text("Numbered list") }, leadingIcon = { Icon(Icons.Rounded.FormatListNumbered, null) }, onClick = { insertMenuOpen = false; insertList(true) })
+                        DropdownMenuItem(text = { Text("Quote selected text") }, leadingIcon = { Icon(Icons.Rounded.FormatQuote, null) }, onClick = { insertMenuOpen = false; insertQuote() })
+                        DropdownMenuItem(text = { Text("Scene break") }, leadingIcon = { Icon(Icons.Rounded.HorizontalRule, null) }, onClick = { insertMenuOpen = false; insertText("\n\n* * *\n\n") })
+                        DropdownMenuItem(text = { Text("Em dash") }, onClick = { insertMenuOpen = false; insertText("—") })
+                        DropdownMenuItem(text = { Text("Ellipsis") }, onClick = { insertMenuOpen = false; insertText("…") })
+                    }
+                }
+                TextButton(onClick = { textSize = (textSize - 1f).coerceAtLeast(14f) }, enabled = textSize > 14f, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("A−") }
+                TextButton(onClick = { textSize = (textSize + 1f).coerceAtMost(28f) }, enabled = textSize < 28f, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("A+") }
             }
         }
         }
@@ -4242,7 +4558,7 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
             TextButton(onClick = {
                 scope.launch {
                     saveState = "Saving checkpoint…"
-                    withContext(Dispatchers.IO) { s.createWritingCheckpoint(chapter.id, title, body) }
+                    withContext(Dispatchers.IO) { s.createWritingCheckpoint(chapter.id, title, markdownBody) }
                     revisionList = s.writingRevisions(chapter.id)
                     lastCheckpointAt = System.currentTimeMillis()
                     saveState = "Saved on this device"
@@ -4261,12 +4577,15 @@ private fun WritingChapterEditor(s: Store, chapter: WritingChapter, projectChapt
                 scope.launch {
                     saveState = "Restoring version…"
                     val restored = withContext(Dispatchers.IO) {
-                        s.createWritingCheckpoint(chapter.id, title, body)
+                        s.createWritingCheckpoint(chapter.id, title, markdownBody)
                         s.loadWritingRevision(chapter.id, revision.id)
                     }
                     if (restored != null) {
                         title = restored.title
-                        bodyValue = TextFieldValue(restored.body, TextRange(restored.body.length))
+                        val restoredDoc = parseMarkdownToNativeDoc(restored.body)
+                        charMasks = restoredDoc.charMasks
+                        bodyValue = TextFieldValue(restoredDoc.plainText, TextRange(restoredDoc.plainText.length))
+                        styleVersion++
                         lastCheckpointAt = System.currentTimeMillis()
                         saveState = "Version restored"
                     } else saveState = "Restore failed"
