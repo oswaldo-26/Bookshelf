@@ -163,22 +163,41 @@ object VoicePackManager {
     }
 }
 
-suspend fun extractPdfPageText(file: File, pageIndex: Int): String = withContext(Dispatchers.IO) {
-    runCatching {
-        PDDocument.load(file).use { doc ->
-            val pageNumber = (pageIndex + 1).coerceIn(1, doc.numberOfPages.coerceAtLeast(1))
-            val stripper = PDFTextStripper().apply {
-                startPage = pageNumber
-                endPage = pageNumber
-                sortByPosition = true
+class PdfPageTextReader(private val file: File) {
+    @Volatile
+    private var document: PDDocument? = null
+    private val lock = Any()
+
+    suspend fun getPageText(pageIndex: Int): String = withContext(Dispatchers.IO) {
+        runCatching {
+            synchronized(lock) {
+                val doc = document ?: PDDocument.load(file).also { document = it }
+                val pageNumber = (pageIndex + 1).coerceIn(1, doc.numberOfPages.coerceAtLeast(1))
+                val stripper = PDFTextStripper().apply {
+                    startPage = pageNumber
+                    endPage = pageNumber
+                    sortByPosition = false
+                }
+                stripper.getText(doc)
+                    .replace(Regex("-\r?\n"), "")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
             }
-            stripper.getText(doc)
-                .replace(Regex("-\r?\n"), "")
-                .replace(Regex("\\s+"), " ")
-                .trim()
+        }.getOrDefault("")
+    }
+
+    fun close() {
+        synchronized(lock) {
+            runCatching { document?.close() }
+            document = null
         }
-    }.getOrDefault("")
+    }
 }
+
+suspend fun extractPdfPageText(file: File, pageIndex: Int): String =
+    PdfPageTextReader(file).let { reader ->
+        try { reader.getPageText(pageIndex) } finally { reader.close() }
+    }
 
 private fun splitIntoSentences(text: String): List<String> {
     if (text.isBlank()) return emptyList()
@@ -188,13 +207,28 @@ private fun splitIntoSentences(text: String): List<String> {
     for (part in text.split(regex)) {
         val clean = part.trim()
         if (clean.isEmpty()) continue
-        if (buffer.isNotEmpty() && buffer.length + clean.length > 260) {
+        // Keep the very first chunk short so speech starts almost immediately!
+        if (sentences.isEmpty()) {
+            if (clean.length > 110) {
+                val commaSplit = clean.indexOf(',', 40).takeIf { it in 40..110 } ?: -1
+                if (commaSplit > 0) {
+                    sentences += clean.substring(0, commaSplit + 1).trim()
+                    sentences += clean.substring(commaSplit + 1).trim()
+                } else {
+                    sentences += clean
+                }
+            } else {
+                sentences += clean
+            }
+            continue
+        }
+        if (buffer.isNotEmpty() && buffer.length + clean.length > 220) {
             sentences += buffer.toString()
             buffer = StringBuilder()
         }
         if (buffer.isNotEmpty()) buffer.append(' ')
         buffer.append(clean)
-        if (buffer.length >= 90) {
+        if (buffer.length >= 80) {
             sentences += buffer.toString()
             buffer = StringBuilder()
         }
@@ -212,6 +246,11 @@ class NeuralTtsPlayer(private val context: Context) {
 
     @Volatile
     var speed: Float = 1.0f
+
+    fun warmupAsync(scope: CoroutineScope) {
+        if (tts != null || !VoicePackManager.isInstalled(context)) return
+        scope.launch(Dispatchers.IO) { ensureEngine() }
+    }
 
     private fun ensureEngine(): OfflineTts? {
         tts?.let { return it }

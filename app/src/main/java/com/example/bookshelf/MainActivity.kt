@@ -6066,13 +6066,18 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
     val context = LocalContext.current
     val activity = context as? Activity
     val ttsPlayer = remember(book.id) { NeuralTtsPlayer(context.applicationContext) }
+    val pageTextReader = remember(book.id) { PdfPageTextReader(s.file(book.id)) }
     var readAloudOpen by remember(book.id) { mutableStateOf(false) }
     var voicePackState by remember { mutableStateOf(VoicePackManager.currentState(context)) }
     var playbackState by remember(book.id) { mutableStateOf(ReadAloudPlaybackState.Stopped) }
     var readSpeed by remember(book.id) { mutableFloatStateOf(1.0f) }
     var readAloudStatusNote by remember(book.id) { mutableStateOf("") }
     DisposableEffect(book.id) {
-        onDispose { ttsPlayer.release() }
+        ttsPlayer.warmupAsync(scope)
+        onDispose {
+            ttsPlayer.release()
+            pageTextReader.close()
+        }
     }
     var jumpValue by remember { mutableStateOf((currentPage + 1).toString()) }
     var previousPage by remember { mutableIntStateOf(currentPage) }
@@ -6189,8 +6194,8 @@ fun Reader(s: Store, book: Book, onClose: () -> Unit, onInfo: () -> Unit) {
         readAloudOpen = true
         ttsPlayer.speed = readSpeed
         scope.launch {
-            readAloudStatusNote = "Extracting page text…"
-            val text = extractPdfPageText(s.file(book.id), pageIndex)
+            readAloudStatusNote = "Loading page ${pageIndex + 1}…"
+            val text = pageTextReader.getPageText(pageIndex)
             if (text.isBlank()) {
                 readAloudStatusNote = "No readable text found on this page"
                 playbackState = ReadAloudPlaybackState.Stopped
